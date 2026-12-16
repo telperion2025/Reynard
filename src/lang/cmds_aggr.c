@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright (c) 2025 The Reynard contributors */
 /**
  * @file cmds_aggr.c
