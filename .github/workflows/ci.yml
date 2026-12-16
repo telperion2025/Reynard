@@ -151,7 +151,11 @@ jobs:
           cmake --build build -j 2
       - name: CPack DEB/RPM/TGZ (ubuntu)
         if: runner.os == 'Linux'
-        run: cd build && cpack -G DEB -G RPM -G TGZ
+        # NB: repeated -G flags do not accumulate in cpack; use one quoted list
+        run: cd build && cpack -G "DEB;RPM;TGZ"
+      - name: Verify package artifacts exist (fail loudly otherwise)
+        if: runner.os == 'Linux'
+        run: ls -la build/*.deb build/*.rpm build/*.tar.gz
       - name: macOS universal2 zip + ZIP (macos)
         if: runner.os == 'macOS'
         run: |
