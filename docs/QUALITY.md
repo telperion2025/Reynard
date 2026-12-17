@@ -27,7 +27,11 @@
   141.7 MB/s (gate >60), CDX build 100k 0.66 s (gate <2 s), parse 55 MB/s
   (gate >5), `--version` startup 5.5 ms (gate <20 ms), batch RSS 2.3 MB
   (gate <8 MB). Sanitizer builds skip the wall-clock gates (DEVIATIONS 61).
-- Sanitizers: ASan+UBSan per commit (ci.yml build-test, both OS x both CC);
+- CI topology: ubuntu runs as a gcc x clang matrix; the two macOS legs
+  run sequentially in one `build-test-macos` job because three parallel
+  macos-latest jobs got one job evicted from the runner queue (observed as
+  `cancelled`); coverage is unchanged (macOS gcc AND clang).
+- Sanitizers: ASan+UBSan per commit (ci.yml build-test + build-test-macos, both OS x both CC);
   valgrind memcheck weekly (`.github/workflows/valgrind.yml`);
   MSan monthly (`.github/workflows/msan.yml`); daily soak loop
   (`.github/workflows/soak.yml`, 6 h Actions cap, DEVIATIONS 63).

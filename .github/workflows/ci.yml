@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         cc: [gcc, clang]
     env:
       CC: ${{ matrix.cc }}
@@ -42,6 +42,39 @@ jobs:
           ./reynard-harness lockrace .test-work
           ./reynard-harness golden tests/golden "$PWD/reynard" testdata/gen .test-work
           ./reynard-harness cdx .test-work
+
+  build-test-macos:
+    # macOS matrix legs run sequentially in ONE job: with three parallel
+    # macos-latest jobs, GitHub evicts one from the runner queue after
+    # ~15 min (observed 3x as "cancelled"), so we need only one macOS
+    # build runner at a time. Coverage is unchanged: gcc AND clang on macOS.
+    name: macos-latest / gcc+clang (sequential)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: gcc then clang (full build+test matrix per compiler)
+        run: |
+          for CC_NAME in gcc clang; do
+            echo "=== macOS $CC_NAME ==="
+            rm -rf build build-san .test-work
+            CC=$CC_NAME cmake -B build -DRX_WERROR=on -DCMAKE_BUILD_TYPE=Debug
+            cmake --build build -j 2
+            CC=$CC_NAME cmake -B build-san -DRX_WERROR=on \
+              -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+              -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+            cmake --build build-san -j 2
+            export ASAN_OPTIONS=detect_leaks=0  # LSan unsupported on macOS
+            ctest --test-dir build-san --output-on-failure
+            ctest --test-dir build --output-on-failure
+            make -f Makefile.simple clean
+            CC=$CC_NAME make -f Makefile.simple
+            ./reynard-harness selftest
+            ./reynard-harness conformance tests/conformance "$PWD/reynard" testdata/gen .test-work
+            ./reynard-harness roundtrip testdata/gen .test-work
+            ./reynard-harness lockrace .test-work
+            ./reynard-harness golden tests/golden "$PWD/reynard" testdata/gen .test-work
+            ./reynard-harness cdx .test-work
+          done
 
   conformance-index:
     name: Conformance index freshness
