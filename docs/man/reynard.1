@@ -46,11 +46,12 @@ Use an alternate config file.
 .B \-\-no\-mouse
 Disable all mouse backends.
 .TP
-.BI --mouse= auto|sgr|u1000|1002|1015|gpm|sysmouse
+.BI --mouse= auto|sgr|u1000|1002|1015|gpm|sysmouse|off
 Force a mouse backend.
 .TP
 .BI --utf8= on|off
-Force wide-character mode.
+Draw with UTF-8 characters, or with plain ASCII and the terminal's
+line-drawing set. The default follows the locale.
 .TP
 .BR \-\-version ", " \-V
 Print version and exit.
@@ -88,13 +89,14 @@ Command history (interactive mode).
 Config path override.
 .TP
 .B REYNARD_DATAPATH
-Data file search path.
+Directories to search for tables and programs, separated by commas or
+semicolons; the initial value of SET PATH.
 .TP
 .B REYNARD_CODEPAGE
 Default code page.
 .TP
 .B REYNARD_NOUPDATE
-Open everything read-only (safety flag).
+When set and not 0, open every table read-only.
 .TP
 .B RX_LOG
 Trace level: debug, info, warn, error.

@@ -3,7 +3,60 @@
 All notable changes per milestone (spec §0.5). Format: Keep a Changelog;
 Reynard is pre-1.0, versions are milestone tags M0..M10 then v1.0.0.
 
-## [Unreleased] — M0..M6
+## [Unreleased] — review fixes
+
+### Data safety
+- PACK and ZAP build new files and swap them in; an interruption leaves the
+  old table or the new one. Memos, general fields and code pages survive PACK.
+- Transactions: every old value reaches the disk before the write it protects;
+  a program that finds another program's crashed transaction undoes it, one
+  that is still running is left alone. Rollback covers memos and appends.
+- Shared tables: appends, memo allocation and index updates are serialized;
+  RLOCK/FLOCK re-read the record, lock conflicts follow SET REPROCESS, shared
+  and exclusive opens exclude each other, locks survive closing a second
+  handle (Linux).
+- Indexes: a program that dies while changing a table no longer leaves an
+  index that silently misses keys; it is recognised and rebuilt.
+- A table whose header promises more records than the file has opens with
+  NOUPDATE only.
+
+### FoxPro files
+- .CDX and .IDX files now have FoxPro's layout (the old ones were readable by
+  Reynard only). Old Reynard index files are still read.
+- Visual FoxPro tables: 4-byte memo pointers, the database link in the header,
+  two-digit header year, times stored a millisecond short.
+
+### Language
+- `=` with SET EXACT OFF compares by the length of the right side; SEEK is
+  case-sensitive; NOT binds looser than comparisons; MOD() and % follow the
+  divisor's sign; `-` moves blanks to the end.
+- Text functions count characters, not bytes; UPPER/LOWER/PROPER know accented,
+  Greek and Cyrillic letters; TRIM() keeps leading blanks; STR() without
+  decimals has none; DOW()/CDOW()/WEEK() were off; empty and impossible dates
+  are safe.
+- USE closes the table that was open in the area; `IN 0` takes the lowest free
+  area; `IN` no longer selects it; USED(), ALIAS() and others ignore case.
+- Fields hide variables of the same name.
+- PARAMETERS works in procedures and with DO file WITH; functions without
+  RETURN give .T.; an error in a function shows its own line, once.
+- & macros work in loops and block headers; `;` continues a line anywhere.
+- A syntax error in an operand no longer crashes the parser.
+- The .RXP cache never loaded (its header was checked against itself) and did
+  not store index expressions. Both are fixed; format version 2.
+
+### Settings, build and tests
+- reynard.cfg: HISTORY, MOUSE, UTF8, COLOR SCHEME, function keys and SET lines
+  take effect; so do --mouse, --utf8, REYNARD_NOUPDATE and REYNARD_DATAPATH.
+  ON KEY LABEL works for all function, Ctrl and Alt keys, not only F1.
+- UTF-8 typed at the terminal arrives as characters; mouse protocol 1015 is
+  decoded.
+- `-DUSE_SYSTEM_NCURSES=off` works: ncurses is fetched, checked (the sha256 in
+  the script was wrong) and built.
+- Seven fuzz targets instead of one; valgrind follows into the program under
+  test; new tests `shared_tables` and `foxpro_files`; every conformance case
+  also runs from its compiled program; conformance cases 98-106.
+
+## [1.0.0] — M0..M10
 
 ### M0 — Skeleton and term layer
 - CMake + Makefile.simple builds, zero warnings under -Wall -Wextra

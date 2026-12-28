@@ -41,8 +41,14 @@ comparison `= == <> != # < > <= >= $` — `+ -` (string `-` shifts trailing
 spaces of the left operand) — `* / %` — `** ^` (right associative) — unary
 `- +`.
 
-- `=` honors SET EXACT exactly: with EXACT OFF the shorter string is padded
-  with spaces; `==` is always exact. `$` is substring, case-sensitive.
+- With SET EXACT OFF `a = b` asks whether `a` begins with `b`: `"abcd" = "abc"`
+  and `"abc" = ""` are true, `"abc" = "abcd"` is false. With SET EXACT ON the
+  shorter side is padded with blanks. `==` is always exact. `$` is substring,
+  case-sensitive. INLIST() follows SET EXACT too.
+- `NOT a = b` means `NOT (a = b)`; `!` is the same operator as `NOT`.
+- `%` and MOD() give a result with the sign of the divisor.
+- A field hides a variable of the same name; `m.name` or `m->name` reaches the
+  variable.
 - `.AND.` / `.OR.` are lazy: the right operand is not evaluated when the
   result is decided (conformance case 04).
 - Date arithmetic: `date ± days`, `date - date` = days, `datetime ±
@@ -58,7 +64,7 @@ Status legend: ✅ implemented (milestone noted), 🚧 partial, ⏳ planned (mil
 
 | Command | Status |
 | --- | --- |
-| `USE [table] [IN n\|alias] [ALIAS a] [AGAIN] [EXCLUSIVE\|SHARED] [NOUPDATE] [INDEX f1[,f2...]] [ORDER n\|TAG t [OF cdx]]` | ✅ M6 (INDEX/ORDER attach + controlling order) |
+| `USE [table] [IN n\|alias] [ALIAS a] [AGAIN] [EXCLUSIVE\|SHARED] [NOUPDATE] [INDEX f1[,f2...]] [ORDER n\|TAG t [OF cdx]]` | ✅ M6 (INDEX/ORDER attach + controlling order); replaces the table open in that area; `IN 0` = lowest free area; `IN` does not select the area |
 | `CLOSE [ALL\|DATABASES]` | ✅ |
 | `SELECT n\|alias` | ✅ |
 | `GO\|GOTO TOP\|BOTTOM\|RECORD n\|expr` | ✅ |
@@ -66,7 +72,7 @@ Status legend: ✅ implemented (milestone noted), 🚧 partial, ⏳ planned (mil
 | `LIST [scope] [FOR/WHILE] [FIELDS ...] [OFF]` / `DISPLAY [scope] ...` | ✅ M2: scopes, FOR/WHILE, FIELDS, OFF, SET FILTER/HEADINGS/DELETED, deleted `*` marker |
 | `BROWSE [FIELDS f[:H="t"][:W=n][:P="p"][:V=e[:E="m"]][:F][:R], ...] [PARTITION n] [LEDIT|REDIT] [FREEZE f] [LOCK n] [WIDTH n] [NOAPPEND] [NODELETE] [NOEDIT|NOMODIFY] [NOWAIT] [TITLE "t"] [FOR e] [WHEN e] [VALID[:F] e[:E="m"]]` / `CHANGE` | ✅ M4 interactive grid (§9.1: nav/edit/:V/FREEZE/PARTITION/LEDIT/REDIT/mouse; raises R_ERR_NOUI 601 in batch); header popover sort/filter ⏳ M6; memo-cell editing ⏳ M7 |
 | `LOCATE [scope] FOR e [WHILE e]` / `CONTINUE` | ✅ M2 (FOUND(), `Record = n`); scans in tag order when an index order is active |
-| `SEEK e` | ✅ M6 (controlling order; SET EXACT ON = exact match, OFF = first key >= e; miss → EOF, FOUND()=.F.; SET DELETED ON skips deleted entries) |
+| `SEEK e` | ✅ M6 (controlling order, case-sensitive; SET EXACT ON = whole key, OFF = start of the key; miss → EOF, FOUND()=.F.; SET DELETED ON skips deleted entries) |
 | `INDEX ON e TO file \| TAG t [OF cdx] [FOR e] [UNIQUE] [DESCENDING] [ADDITIVE]` / `REINDEX` | ✅ M6 (structural CDX tag or standalone .idx; new tag becomes controlling; REINDEX rebuilds all tags) |
 | `SET INDEX TO [f1[,f2...]] [ADDITIVE]` / `SET ORDER TO [n \| [TAG] t [OF cdx] \| e]` / `SET UNIQUE ON\|OFF` | ✅ M6 (SET INDEX TO bare closes non-structural files; ORDER 0 = natural order) |
 | `APPEND BLANK` / `APPEND FROM f [TYPE] SDF\|DELIMITED [WITH c\|BLANK\|TAB]` (bare APPEND ✅ M4: append-mode BROWSE grid interactively, R_ERR_NOUI 601 in batch) / `REPLACE [scope] [FOR/WHILE] f WITH e, ...` / `DELETE` / `RECALL` / `PACK` / `ZAP` / `COPY TO f [FIELDS..] [scope] [TYPE SDF\|DELIMITED [WITH..]]` / `COPY STRUCTURE TO f [FIELDS..] [EXTENDED]` / `CREATE f FROM struct` / `FLUSH` / `UNLOCK [ALL]` | ✅ M2; SORT TO/TOTAL TO/COUNT/SUM/AVERAGE/CALCULATE/SCATTER/GATHER ⏳ M7+ |
@@ -125,11 +131,12 @@ SET ALTERNATE, EVALUATE(), GETEXPR, SUSPEND/RESUME interactive (batch: note only
 
 ✅ implemented at M1 (conformance-tested):
 
-- **String**: LEN, UPPER, LOWER, TRIM, LTRIM, RTRIM, ALLTRIM, LEFT, RIGHT,
+- **String** (positions and lengths count characters, not bytes): LEN, UPPER, LOWER, TRIM, LTRIM, RTRIM, ALLTRIM, LEFT, RIGHT,
   SUBSTR, AT, ATC, RAT, OCCURS, CHR, ASC, SPACE, REPLICATE, PADL, PADR,
   PADC, STR, VAL, STRTRAN, STUFF, LIKE, INLIST, ISALPHA, ISLOWER, ISUPPER,
   ISDIGIT, PROPER, EMPTY, ISBLANK, VALTYPE, TYPE, TRANSFORM (basic),
   ISLEADBYTE (always .F., see DEVIATIONS).
+- Dates that do not exist, such as `CTOD("13/45/99")`, become empty dates.
 - **Numeric**: ABS, INT, CEILING, FLOOR, EXP, LOG, LOG10, SQRT, SIGN,
   ROUND, MOD, RAND (seed-frozen in `-t`), MAX, MIN, BETWEEN, IIF, FV, PV,
   PAYMENT, PI.

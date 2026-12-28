@@ -78,8 +78,8 @@ make -f Makefile.simple test
 make -f Makefile.simple install DESTDIR=/tmp/stage
 ```
 
-CMake options: `-DUSE_SYSTEM_NCURSES=on|off` (default on; off builds the
-vendored ncurses 6.4+, used on macOS), `-DENABLE_FUZZ=on` (libFuzzer
+CMake options: `-DUSE_SYSTEM_NCURSES=on|off` (default on; off fetches
+ncurses 6.5, checks its sha256 and links it statically), `-DENABLE_FUZZ=on` (libFuzzer
 harnesses), `-DRX_WERROR=on` (warnings as errors, used in CI).
 
 ## Usage
@@ -92,8 +92,8 @@ reynard [options] [script.prg]
   --run <app.rpp> run a packaged application (M9)
   --cfg <file>    alternate config file
   --no-mouse      disable all mouse backends
-  --mouse=<m>     force mouse backend: auto|sgr|u1000|1002|1015|gpm|sysmouse
-  --utf8=on|off   force wide-char mode
+  --mouse=<m>     force mouse backend: auto|sgr|u1000|1002|1015|gpm|sysmouse|off
+  --utf8=on|off   draw with UTF-8 characters or plain ASCII (default: locale)
   --version, -V   print version
   --help, -h      help
   --dump-license  print the license
@@ -159,7 +159,7 @@ the alternate charset when only narrow ncurses is available.
 
 ## Configuration
 
-Config file: `$XDG_CONFIG_HOME/reynard/reynard.cfg` (override with
+Config file (not read with `-t`, unless named): `$XDG_CONFIG_HOME/reynard/reynard.cfg` (override with
 `--cfg` or the `REYNARD_CFG` environment variable). One statement per
 line; `#` comments; parse errors print a warning and are skipped:
 
@@ -170,9 +170,17 @@ F12 = "DO mymacro"
 HISTORY = 1000
 CODEPAGE_DEFAULT = 1252
 MOUSE = auto
+SET EXACT ON
+DECIMALS = 4
 ```
 
-Environment variables: `REYNARD_CFG`, `REYNARD_DATAPATH`,
+`COLOR SCHEME n` takes FoxPro color pairs (schemes 1, 3, 4, 5, 8 and 10 are
+used, an empty pair keeps the old color). `F1` to `F12` run a command, as ON
+KEY LABEL does. Any SET option works, written as a command or as
+`OPTION = value`.
+
+Environment variables: `REYNARD_CFG`, `REYNARD_DATAPATH`
+(initial SET PATH),
 `REYNARD_CODEPAGE`, `REYNARD_NOUPDATE` (open everything read-only),
 `RX_LOG` (`debug|info|warn|error` tracing), plus standard `TERM`,
 `COLORTERM`, `LANG` (only `*.UTF-8` enables UTF-8 mode), `TMPDIR`,
@@ -194,10 +202,11 @@ built-in functions. The complete command and function reference is
 ## Testing
 
 ```sh
-ctest --test-dir build --output-on-failure   # 12 tests incl. spec 11.3 perf gates
+ctest --test-dir build --output-on-failure   # 14 tests incl. spec 11.3 perf gates
 # or directly:
 ./build/reynard-harness selftest                 # term/mouse backend self-test
 ./build/reynard-harness conformance tests/conformance ./build/reynard testdata/gen /tmp/work
+./build/reynard-harness shared ./build/reynard testdata/gen /tmp/work   # several programs, crashes
 ./build/reynard-harness perf /tmp/work ./build/reynard   # spec 11.3 perf gates
 ```
 
