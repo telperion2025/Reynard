@@ -9,7 +9,9 @@
 #ifndef REYNARD_TERM_IF_H
 #define REYNARD_TERM_IF_H
 
+#ifndef _POSIX_C_SOURCE /* newer systems set a later one for _GNU_SOURCE */
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <stddef.h>
 #include <stdint.h>

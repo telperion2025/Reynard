@@ -9,7 +9,9 @@
 #ifndef REYNARD_LANG_H
 #define REYNARD_LANG_H
 
+#ifndef _POSIX_C_SOURCE /* newer systems set a later one for _GNU_SOURCE */
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <stdarg.h>
 #include <stddef.h>
