@@ -96,6 +96,16 @@ static void lx_skip_inline_comment(lexer* lx) {
     }
 }
 
+/* behind a line-initial word: does a variable of that name get a value,
+   text = "x" or text(1) = "x"? */
+static int lx_names_variable(const lexer* lx) {
+    size_t i = lx->pos;
+    while (i < lx->len && (lx->src[i] == ' ' || lx->src[i] == '\t')) {
+        i++;
+    }
+    return i < lx->len && (lx->src[i] == '=' || lx->src[i] == '(' || lx->src[i] == '[');
+}
+
 /* after a line-initial TEXT word: consume the raw block up to the ENDTEXT
    line, emitting a synthetic ENDTEXT word token so the parser can find the
    block end (parse_text captures the verbatim span from token offsets) */
@@ -134,6 +144,33 @@ static void lx_skip_text_block(lexer* lx) {
     }
 }
 
+/* A ; that ends its line, apart from blanks and a && comment, joins the next
+   line to this one: consume through the line break. */
+static int lx_at_continuation(lexer* lx) {
+    size_t q = lx->pos + 1;
+    while (q < lx->len && (lx->src[q] == ' ' || lx->src[q] == '\t' || lx->src[q] == '\r')) {
+        q++;
+    }
+    if (q + 1 < lx->len && lx->src[q] == '&' && lx->src[q + 1] == '&') {
+        while (q < lx->len && lx->src[q] != '\n') {
+            q++;
+        }
+    }
+    if (q >= lx->len || lx->src[q] != '\n') {
+        return 0;
+    }
+    while (lx->pos <= q) {
+        lx_get(lx);
+    }
+    return 1;
+}
+
+static int lx_abort(lexer* lx, const char* msg) {
+    int rc = lx_fail(lx, msg);
+    rx_lex_free(lx->toks, lx->n);
+    return rc;
+}
+
 int rx_lex(const char* src, const char* fname, rx_tok** out, size_t* nout, r_err* err) {
     lexer lx;
     memset(&lx, 0, sizeof(lx));
@@ -167,6 +204,9 @@ int rx_lex(const char* src, const char* fname, rx_tok** out, size_t* nout, r_err
             lx_skip_inline_comment(&lx); /* * full-line comment */
             continue;
         }
+        if (c == ';' && lx_at_continuation(&lx)) {
+            continue;
+        }
         int line = lx.line, col = lx.col;
         if (c == '"' || c == '\'') {
             char q = lx_get(&lx);
@@ -189,7 +229,7 @@ int rx_lex(const char* src, const char* fname, rx_tok** out, size_t* nout, r_err
             }
             if (!closed) {
                 sb_free(&sb);
-                return lx_fail(&lx, "Unterminated string");
+                return lx_abort(&lx, "Unterminated string");
             }
             if (!sb.buf) {
                 sb_putc(&sb, '\0');
@@ -210,7 +250,7 @@ int rx_lex(const char* src, const char* fname, rx_tok** out, size_t* nout, r_err
             }
             if (lx_peek(&lx) != '}') {
                 sb_free(&sb);
-                return lx_fail(&lx, "Unterminated date literal");
+                return lx_abort(&lx, "Unterminated date literal");
             }
             lx_get(&lx);
             lx_emit(&lx, TK_OP, "{", 1, OP_LP, 0); /* marker reused below */
@@ -262,7 +302,8 @@ int rx_lex(const char* src, const char* fname, rx_tok** out, size_t* nout, r_err
             lx_emit(&lx, TK_WORD, lx.src + start, tn, 0, 0);
             lx.toks[lx.n - 1].line = line;
             lx.toks[lx.n - 1].col = col;
-            if (line_start && tn == 4 && strncasecmp(lx.src + start, "TEXT", 4) == 0) {
+            if (line_start && tn == 4 && strncasecmp(lx.src + start, "TEXT", 4) == 0 &&
+                !lx_names_variable(&lx)) {
                 lx_skip_text_block(&lx);
             }
             continue;
@@ -278,6 +319,9 @@ int rx_lex(const char* src, const char* fname, rx_tok** out, size_t* nout, r_err
             lx_get(&lx);
             int op = c == '<' ? OP_LE : c == '>' ? OP_GE : c == '!' ? OP_NE : OP_EQ;
             lx_emit(&lx, TK_OP, "", 0, op, 0);
+        } else if (c == '!') { /* short for NOT */
+            lx_get(&lx);
+            lx_emit(&lx, TK_WORD, "NOT", 3, 0, 0);
         } else if (c == '<' && c2 == '>') {
             lx_get(&lx);
             lx_get(&lx);
@@ -314,6 +358,9 @@ int rx_lex(const char* src, const char* fname, rx_tok** out, size_t* nout, r_err
                 break;
             case '=':
                 op = OP_EQ;
+                break;
+            case '#':
+                op = OP_NE;
                 break;
             case '<':
                 op = OP_LT;
@@ -358,7 +405,7 @@ int rx_lex(const char* src, const char* fname, rx_tok** out, size_t* nout, r_err
                 op = OP_AT;
                 break;
             default:
-                return lx_fail(&lx, "Unexpected character");
+                return lx_abort(&lx, "Unexpected character");
             }
             lx_emit(&lx, TK_OP, "", 0, op, 0);
         }

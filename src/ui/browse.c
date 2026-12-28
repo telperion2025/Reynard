@@ -350,6 +350,23 @@ static void browse_begin_edit(rx_ui* ui, rx_browse* b, uint32_t cp) {
     ui->dirty = 1;
 }
 
+/* write the current record, bring its index keys up to date and release the
+   locks the edit took */
+static void browse_save(rx_ui* ui, rx_browse* b) {
+    uint32_t recno = 0;
+    int rc = rx_flush(b->dbf);
+    rx_dbf_recno(b->dbf, &recno);
+    if (rc == R_OK) {
+        rc = rx_index_maintain_rec(b->ctx, b->dbf, recno);
+    }
+    int frc = rx_command_finish(b->ctx);
+    if (rc != R_OK || frc != R_OK) {
+        char msg[256];
+        rx_status_message(rc != R_OK ? rc : frc, msg, sizeof(msg));
+        ui_set_msg(ui, "%s", msg);
+    }
+}
+
 /* commit the editor into the field; 1 = leave edit mode, 0 = stay editing */
 static int browse_commit(rx_ui* ui, rx_browse* b) {
     int col = b->editing;
@@ -360,15 +377,13 @@ static int browse_commit(rx_ui* ui, rx_browse* b) {
         ui_set_msg(ui, "Invalid value for %s", c->header);
         return 0; /* stay in the editor */
     }
-    if (!rx_dbf_is_exclusive(b->dbf)) {
-        int rc = rx_rlock(b->dbf, b->cur);
-        if (rc != R_OK) {
-            ui_set_msg(ui, "Record is in use by another process");
-            rx_rval_free(&nv);
-            b->editing = -1;
-            ui->dirty = 1;
-            return 1;
-        }
+    if (rx_dbf_is_readonly(b->dbf) || rx_autolock(b->dbf, b->cur) != R_OK) {
+        ui_set_msg(ui, rx_dbf_is_readonly(b->dbf) ? "File is read only"
+                                                  : "Record is in use by another process");
+        rx_rval_free(&nv);
+        b->editing = -1;
+        ui->dirty = 1;
+        return 1;
     }
     rval old;
     rx_rval_undef(&old);
@@ -398,11 +413,9 @@ static int browse_commit(rx_ui* ui, rx_browse* b) {
     }
     if (bad) {
         rx_dbf_put(b->dbf, c->fldidx, &old); /* revert */
-        rx_flush(b->dbf);
         ui_set_msg(ui, "%s", vmsg);
-    } else {
-        rx_flush(b->dbf);
     }
+    browse_save(ui, b);
     rx_rval_free(&old);
     rx_rval_free(&nv);
     b->editing = -1;
@@ -414,17 +427,16 @@ static void browse_toggle_delete(rx_ui* ui, rx_browse* b) {
     if (b->nodelete) {
         return;
     }
-    if (!rx_dbf_is_exclusive(b->dbf)) {
-        int rc = rx_rlock(b->dbf, b->cur);
-        if (rc != R_OK) {
-            ui_set_msg(ui, "Record is in use by another process");
-            return;
-        }
+    if (rx_autolock(b->dbf, b->cur) != R_OK) {
+        ui_set_msg(ui, "Record is in use by another process");
+        return;
     }
     int del;
     rx_dbf_deleted(b->dbf, &del);
-    rx_dbf_set_deleted(b->dbf, !del);
-    rx_flush(b->dbf);
+    if (rx_dbf_set_deleted(b->dbf, !del) != R_OK) {
+        ui_set_msg(ui, "File is read only");
+    }
+    browse_save(ui, b);
     ui->dirty = 1;
 }
 
@@ -432,22 +444,14 @@ static void browse_append(rx_ui* ui, rx_browse* b) {
     if (b->noappend) {
         return;
     }
-    int rc = R_OK;
-    if (!rx_dbf_is_exclusive(b->dbf)) {
-        rc = rx_flock(b->dbf);
-    }
     uint32_t recno = 0;
-    if (rc == R_OK) {
-        rc = rx_dbf_append(b->dbf, &recno);
-        if (!rx_dbf_is_exclusive(b->dbf)) {
-            rx_funlock(b->dbf);
-        }
-    }
+    int rc = rx_dbf_append(b->dbf, &recno);
     if (rc != R_OK) {
-        ui_set_msg(ui, "Record is in use by another process");
+        ui_set_msg(ui, rc == R_ERR_IO_PERM ? "File is read only"
+                                           : "Record is in use by another process");
         return;
     }
-    rx_flush(b->dbf);
+    browse_save(ui, b);
     browse_goto(ui, b, recno);
     b->col = 0;
     while (b->col < (int)b->ncols && !browse_editable(b, b->col)) {
@@ -1007,7 +1011,7 @@ int ui_browse_open(void* ud, rx_stmt* s) {
     b->editing = -1;
     b->freeze_col = -1;
     b->hscroll = 0;
-    gs_init(&b->ed, 0);
+    gs_init(&b->ed, GS_MAXHIST);
 
     rx_stmt_steal_bcols(s, &b->cols, &b->ncols);
     if (b->ncols == 0) { /* default: one column per field */

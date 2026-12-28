@@ -9,3 +9,19 @@ version = 1
 path = ["**", ".github/**", ".clang-format", ".editorconfig", ".gitignore", "LICENSE"]
 SPDX-License-Identifier = "BSD-2-Clause"
 SPDX-FileCopyrightText = "2025 The Reynard contributors"
+
+# Files made by Visual FoxPro and Clipper, see testdata/reference/PROVENANCE.txt
+[[annotations]]
+path = ["testdata/reference/*.dbf", "testdata/reference/*.CDX", "testdata/reference/*.FPT"]
+SPDX-License-Identifier = "MIT"
+SPDX-FileCopyrightText = "2006-2024 Keith Morrison"
+
+[[annotations]]
+path = "testdata/reference/go-dbase/**"
+SPDX-License-Identifier = "BSD-3-Clause"
+SPDX-FileCopyrightText = "2022 Valentin Kaiser"
+
+[[annotations]]
+path = "testdata/reference/blipper/**"
+SPDX-License-Identifier = "Apache-2.0"
+SPDX-FileCopyrightText = "The blipper authors"

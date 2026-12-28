@@ -56,9 +56,18 @@ int rx_wa_alias(int area, const char** out) {
     return rx_dbf_alias(g_wa[area].dbf, out);
 }
 
+static int g_noupdate = 0;
+
+void rx_data_set_noupdate(int on) {
+    g_noupdate = on;
+}
+
 int rx_wa_open(int area, const char* path, int mode, const char* alias) {
     if (area < 1 || area > RX_MAX_WA) {
         return R_ERR_RANGE;
+    }
+    if (g_noupdate) {
+        mode = RD_READONLY;
     }
     rx_wa_close(area);
     rx_dbf* dbf = NULL;

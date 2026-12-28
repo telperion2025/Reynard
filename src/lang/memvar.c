@@ -73,7 +73,7 @@ void rx_rval_deep(rval* dst, const rval* src) {
 static void rval_deep_impl(rval* dst, const rval* src) {
     *dst = *src;
     if (src->t == RX_T_C) {
-        dst->u.c.utf8 = src->u.c.utf8 ? rx_strdup(src->u.c.utf8) : NULL;
+        dst->u.c.utf8 = rx_memdup0(src->u.c.utf8, src->u.c.n);
         dst->u.c.n = src->u.c.n;
     } else if (src->t == RX_T_M) {
         dst->u.memo.blk = src->u.memo.blk;
@@ -84,7 +84,8 @@ static void rval_deep_impl(rval* dst, const rval* src) {
                 RX_FATAL("out of memory");
             }
             c->n = src->u.memo.loaded->n;
-            c->utf8 = rx_strdup(src->u.memo.loaded->utf8 ? src->u.memo.loaded->utf8 : "");
+            c->utf8 = rx_memdup0(src->u.memo.loaded->utf8 ? src->u.memo.loaded->utf8 : "",
+                                 src->u.memo.loaded->utf8 ? src->u.memo.loaded->n : 0);
             dst->u.memo.loaded = c;
         }
     } else if (src->t == RX_T_G) {
@@ -221,23 +222,30 @@ int rx_array_def(rx_ctx* ctx, const char* name, size_t d1, size_t d2) {
             mv = memvar_slot(&ctx->vars, &ctx->nvars, &ctx->capvars, name);
         }
     }
-    if (mv->is_array) {
-        for (size_t i = 0; i < mv->anelem; i++) {
+    size_t n = d1 * (d2 ? d2 : 1);
+    rval* elem = calloc(n, sizeof(rval));
+    if (!elem) {
+        RX_FATAL("out of memory");
+    }
+    size_t old = mv->is_array ? mv->anelem : 0;
+    for (size_t i = 0; i < n || i < old; i++) {
+        if (i < n && i < old) {
+            elem[i] = mv->aelem[i];
+        } else if (i < n) {
+            elem[i].t = RX_T_L;
+            elem[i].u.l = L_F;
+        } else {
             rx_rval_free(&mv->aelem[i]);
         }
+    }
+    if (mv->is_array) {
         free(mv->aelem);
     }
     mv->is_array = 1;
     mv->adim[0] = d1;
     mv->adim[1] = d2;
-    mv->anelem = d1 * (d2 ? d2 : 1);
-    mv->aelem = calloc(mv->anelem ? mv->anelem : 1, sizeof(rval));
-    if (!mv->aelem) {
-        RX_FATAL("out of memory");
-    }
-    for (size_t i = 0; i < mv->anelem; i++) {
-        rx_rval_undef(&mv->aelem[i]);
-    }
+    mv->anelem = n;
+    mv->aelem = elem;
     rx_rval_free(&mv->val);
     rx_rval_undef(&mv->val);
     return R_OK;
@@ -254,9 +262,22 @@ int rx_array_dims(rx_ctx* ctx, const char* name, size_t* d1, size_t* d2) {
     return R_OK;
 }
 
-static size_t array_off(rx_memvar* mv, size_t i, size_t j) {
-    size_t cols = mv->adim[1] ? mv->adim[1] : 1;
-    return (i - 1) * cols + (j - 1);
+size_t rx_array_index(double d) {
+    return d >= 1 && d <= (double)UINT32_MAX ? (size_t)d : UINT32_MAX; /* not there */
+}
+
+/* element i, j; without a second subscript (j is 0) the elements of a table
+   count on from row to row. NULL when there is no such element. */
+static rval* array_slot(rx_memvar* mv, size_t i, size_t j) {
+    size_t cols = mv->adim[1];
+    size_t at = i - 1;
+    if (cols && j) {
+        if (i > mv->adim[0] || j > cols) {
+            return NULL;
+        }
+        at = (i - 1) * cols + (j - 1);
+    }
+    return i >= 1 && at < mv->anelem ? &mv->aelem[at] : NULL;
 }
 
 int rx_array_get(rx_ctx* ctx, const char* name, size_t i, size_t j, rval* out) {
@@ -264,10 +285,11 @@ int rx_array_get(rx_ctx* ctx, const char* name, size_t i, size_t j, rval* out) {
     if (!mv || !mv->is_array) {
         return R_ERR_TYPE;
     }
-    if (i < 1 || i > mv->adim[0] || (mv->adim[1] && (j < 1 || j > mv->adim[1]))) {
+    const rval* slot = array_slot(mv, i, j);
+    if (!slot) {
         return R_ERR_RANGE;
     }
-    rx_rval_deep(out, &mv->aelem[array_off(mv, i, j)]);
+    rx_rval_deep(out, slot);
     return R_OK;
 }
 
@@ -276,10 +298,10 @@ int rx_array_set(rx_ctx* ctx, const char* name, size_t i, size_t j, const rval* 
     if (!mv || !mv->is_array) {
         return R_ERR_TYPE;
     }
-    if (i < 1 || i > mv->adim[0] || (mv->adim[1] && (j < 1 || j > mv->adim[1]))) {
+    rval* slot = array_slot(mv, i, j);
+    if (!slot) {
         return R_ERR_RANGE;
     }
-    rval* slot = &mv->aelem[array_off(mv, i, j)];
     rx_rval_free(slot);
     rx_rval_deep(slot, v);
     return R_OK;

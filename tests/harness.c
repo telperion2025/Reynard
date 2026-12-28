@@ -12,12 +12,24 @@
  *       <case>.expected and stderr against <case>.expected.err (error
  *       cases require exit code 1).
  */
+/* sanitizer builds are exempt from time and memory budgets. The two tests
+   must not share a line: GCC before 14 has no __has_feature and rejects the
+   call even behind defined(). */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
+#define HARNESS_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+#define HARNESS_SANITIZED 1
+#endif
+#endif
+
 #define _POSIX_C_SOURCE 200809L
 
 /* POSIX system headers come before project headers here: <unistd.h>
    defines R_OK for access(2), and reynard/status.h must own R_OK (=0). */
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,9 +41,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "lang/lang.h"
 #include "reynard/dbf.h"
 #include "term/mouse.h"
 #include "term/term_if.h"
+#include "ui/ui.h"
 #include "util/scrfmt.h"
 #include "util/util.h"
 
@@ -163,6 +177,37 @@ static int selftest_term(void) {
     return failures;
 }
 
+/* reynard.cfg: what is kept, what is turned into commands, what is reported */
+static void selftest_cfg(void) {
+    char path[] = "/tmp/rx-cfg-XXXXXX";
+    int fd = rx_mkstemp(path);
+    static const char text[] = "# a comment\nHISTORY = 25\nMOUSE = sgr\nUTF8 = off\n"
+                               "SET EXACT ON\nCENTURY = ON\nDECIMALS = 4\nnonsense\nUTF8 = maybe\n";
+    CHECK(fd >= 0 && write(fd, text, sizeof(text) - 1) == (ssize_t)sizeof(text) - 1, "write cfg");
+    close(fd);
+    rx_cfg cfg;
+    CHECK(rx_cfg_load(&cfg, path) == R_OK, "load cfg");
+    unlink(path);
+    CHECK(cfg.history == 25 && strcmp(cfg.mouse, "sgr") == 0 && cfg.utf8 == 0, "cfg values");
+    CHECK(cfg.n_warnings == 2, "cfg reports the two bad lines");
+    static const char* const want[] = {"SET EXACT ON", "SET CENTURY ON", "SET DECIMALS TO 4"};
+    CHECK(cfg.n_set == 3, "cfg keeps the SET lines");
+    for (size_t i = 0; i < cfg.n_set && i < 3; i++) {
+        char* cmd = rx_cfg_command(cfg.set_lines[i]);
+        CHECK(strcmp(cmd, want[i]) == 0, want[i]);
+        free(cmd);
+    }
+    rx_cfg_free(&cfg);
+    CHECK(rx_ui_color_scheme(3, "W+/B, N/W") == R_OK, "color scheme");
+    CHECK(rx_ui_color_scheme(3, "W+/B, X/W") == R_ERR_SYNTAX, "unknown color");
+    CHECK(rx_ui_color_scheme(99, "W/B") == R_ERR_RANGE, "unknown scheme");
+    CHECK(rx_term_configure("1002", -1) == R_OK && strstr(rx_term_mouse_seq(1), "?1002h") &&
+              !strstr(rx_term_mouse_seq(1), "?1006h"),
+          "--mouse=1002 asks for that protocol only");
+    CHECK(rx_term_configure("nope", -1) == R_ERR_RANGE, "unknown mouse protocol");
+    rx_term_configure("auto", -1);
+}
+
 static int selftest_mouse(void) {
     /* SGR 1006 press: ESC [ < 0 ; 11 ; 6 M  -> button 1 at (10,5) */
     const uint8_t sgr_press[] = {0x1B, '[', '<', '0', ';', '1', '1', ';', '6', 'M'};
@@ -185,6 +230,13 @@ static int selftest_mouse(void) {
     CHECK(mouse_decode(legacy, sizeof(legacy), &m, &used) == 1 && used == 6 && m.kind == RM_PRESS &&
               m.button == 1 && m.x == 9 && m.y == 4,
           "legacy 1000 decodes");
+    /* urxvt 1015: ESC [ 32 ; 11 ; 6 M; ESC [ 1 ; 5 A is Ctrl+Up, not a mouse */
+    const uint8_t urxvt[] = {0x1B, '[', '3', '2', ';', '1', '1', ';', '6', 'M'};
+    CHECK(mouse_decode(urxvt, sizeof(urxvt), &m, &used) == 1 && m.kind == RM_PRESS && m.x == 10 &&
+              m.y == 5,
+          "urxvt 1015 decodes");
+    const uint8_t ctrl_up[] = {0x1B, '[', '1', ';', '5', 'A'};
+    CHECK(mouse_decode(ctrl_up, sizeof(ctrl_up), &m, &used) == -1, "a key is not a mouse event");
     /* SGR drag: motion (32) + button1 (0) -> b=32 */
     const uint8_t sgr_drag[] = {0x1B, '[', '<', '3', '2', ';', '1', '1', ';', '6', 'M'};
     CHECK(mouse_decode(sgr_drag, sizeof(sgr_drag), &m, &used) == 1 && m.kind == RM_DRAG &&
@@ -329,8 +381,19 @@ static int conformance(const char* dir, const char* bin, const char* fixtures,
             }
         }
     }
+    /* Every case runs twice, each time with fresh files: from source, then
+       from the compiled program (.rxp) the first run left. Both have to give
+       the expected output. */
+    char kept[1100];
+    snprintf(kept, sizeof(kept), "%s/kept-%ld.rxp", absroot, (long)getpid());
     int ran = 0;
-    for (int i = 0; i < n; i++) {
+    for (int turn = 0; turn < 2 * n; turn++) {
+        int i = turn / 2;
+        int cached = turn % 2;
+        if (cached && access(kept, F_OK) != 0) {
+            free(names[i]); /* a syntax error leaves no compiled program */
+            continue;
+        }
         char base[1000], prg[1100], expected[1100], expectederr[1100];
         snprintf(base, sizeof(base), "%s/%s", dir, names[i]->d_name);
         base[strlen(base) - 4] = '\0';
@@ -369,6 +432,12 @@ static int conformance(const char* dir, const char* bin, const char* fixtures,
         char caseprg[1200];
         snprintf(caseprg, sizeof(caseprg), "%s/case.prg", wd);
         copy_file(prg, caseprg);
+        char rxp[1200];
+        snprintf(rxp, sizeof(rxp), "%s/case.rxp", wd);
+        if (cached) {
+            copy_file(kept, rxp);
+            unlink(kept);
+        }
         /* per-case form siblings ship as case.scr / case.frm / case.rlb */
         static const char* exts3[5] = {"scr", "frm", "rlb", "rpj",
                                        "mpr"}; /* M9: project + menu siblings */
@@ -438,13 +507,18 @@ static int conformance(const char* dir, const char* bin, const char* fixtures,
             }
         }
         if (bad) {
-            printf("FAIL %s: %s\n", names[i]->d_name, diff);
+            printf("FAIL %s%s: %s\n", names[i]->d_name, cached ? " (compiled)" : "", diff);
             failures++;
         } else {
-            printf("PASS %s\n", names[i]->d_name);
+            printf("PASS %s%s\n", names[i]->d_name, cached ? " (compiled)" : "");
+        }
+        if (!cached && access(rxp, F_OK) == 0) {
+            copy_file(rxp, kept);
         }
         rm_rf(wd);
-        free(names[i]);
+        if (cached) {
+            free(names[i]);
+        }
     }
     free(names);
     printf("conformance: %d cases, %d failures\n", ran, failures);
@@ -504,7 +578,9 @@ static int roundtrip(const char* fixtures, const char* workroot) {
             continue;
         }
         uint8_t version = hdr[0], mark = hdr[29];
-        int yy = 1900 + hdr[1], mm = hdr[2], dd = hdr[3];
+        /* Visual FoxPro stores a two-digit year, older versions year - 1900 */
+        int vfp = version >= 0x30 && version <= 0x32;
+        int yy = (vfp && hdr[1] < 80 ? 2000 : 1900) + hdr[1], mm = hdr[2], dd = hdr[3];
         rx_dbf* in = NULL;
         int rc = rx_dbf_open(src, RD_READONLY, &in);
         if (rc != R_OK) {
@@ -819,13 +895,17 @@ static int lockrace(const char* workroot) {
     rx_dbf_close(d);
 
     /* phase 1: mutual exclusion — parent holds rec 1, child must conflict */
-    rx_dbf* pd = NULL;
-    CHECK(rx_dbf_open(path, RD_SHARED, &pd) == R_OK, "parent open shared");
-    CHECK(rx_rlock(pd, 1) == R_OK, "parent rlock 1");
-    CHECK(rx_rlock_query(pd, 1) == 0, "own lock not reported as foreign");
+    /* fork first: a child forked later would share the parent's lock */
+    int ready[2];
+    CHECK(pipe(ready) == 0, "pipe");
     pid_t pid = fork();
     if (pid == 0) {
+        char go;
         rx_dbf* cd = NULL;
+        close(ready[1]);
+        if (read(ready[0], &go, 1) != 1) {
+            _exit(9);
+        }
         if (rx_dbf_open(path, RD_SHARED, &cd) != R_OK) {
             _exit(10);
         }
@@ -842,6 +922,13 @@ static int lockrace(const char* workroot) {
         rx_dbf_close(cd);
         _exit(0);
     }
+    rx_dbf* pd = NULL;
+    CHECK(rx_dbf_open(path, RD_SHARED, &pd) == R_OK, "parent open shared");
+    CHECK(rx_rlock(pd, 1) == R_OK, "parent rlock 1");
+    CHECK(rx_rlock_query(pd, 1) == 0, "own lock not reported as foreign");
+    CHECK(write(ready[1], "x", 1) == 1, "release child");
+    close(ready[0]);
+    close(ready[1]);
     int status = 0;
     waitpid(pid, &status, 0);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "child conflict detection");
@@ -1342,6 +1429,30 @@ static int run_in_sandbox(const char* bin, const char* wd, const char* fixtures,
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
 }
 
+/* 1 when a compiled program loads, and compiles to the same bytes again */
+static int rxp_loads(const char* path) {
+    size_t n = 0, nstmt = 0, n2 = 0;
+    char* buf = read_file(path, &n);
+    char* again = NULL;
+    rx_stmt* stmts = NULL;
+    uint8_t hash[32];
+    int ok = 0;
+    if (buf && n >= 40) {
+        memcpy(hash, buf + 8, sizeof(hash)); /* of the source it was made from */
+        if (rx_rxp_unpack(buf, n, hash, &stmts, &nstmt) == R_OK) {
+            ok = rx_rxp_pack(hash, stmts, nstmt, &again, &n2) == R_OK && n2 == n &&
+                 memcmp(buf, again, n) == 0;
+        }
+    }
+    for (size_t i = 0; i < nstmt; i++) {
+        rx_stmt_free(&stmts[i]);
+    }
+    free(stmts);
+    free(again);
+    free(buf);
+    return ok;
+}
+
 static int rxp_mode(const char* dir, const char* bin, const char* fixtures, const char* workroot) {
     char absbin[1200];
     if (bin[0] == '/') {
@@ -1429,6 +1540,10 @@ static int rxp_mode(const char* dir, const char* bin, const char* fixtures, cons
                 fail = 1;
             }
         }
+        if (!fail && !rxp_loads(rxpA)) {
+            snprintf(diff, sizeof(diff), "case.rxp does not load back as written");
+            fail = 1;
+        }
         ran++;
         if (fail) {
             printf("FAIL %s: %s\n", names[i]->d_name, diff);
@@ -1447,158 +1562,162 @@ static int rxp_mode(const char* dir, const char* bin, const char* fixtures, cons
 
 /* ---------------- cdx (M6 gates: byte-level interop validator, deterministic
    round-trip, CDX build perf < 2s for 100k keys, spec §11.3) ----------------
-   The validator below is an independent linear parser of the 500-byte block
-   format (docs/formats.md §4): it shares no code with src/data/cdx.c. */
+   The validator below is an independent recursive parser of FoxPro's compact
+   index layout (docs/formats.md §4): it shares no code with src/data. */
 
-#define HBLOCK 500
-#define HSIG_CDX 0x58444352u /* "RCDX" */
-#define HSIG_IDX 0x58444449u /* "RIDX" */
-#define HTAG_HDR 236
-#define HDIR_HDR 24
+#define HNODE 512
+#define HTAGHDR 1024
+#define HKEYMAX 240
 
-static uint16_t h_u16(const uint8_t* p) {
-    return (uint16_t)(p[0] | (p[1] << 8));
-}
-static uint32_t h_u32(const uint8_t* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-static uint64_t h_u64(const uint8_t* p) {
-    uint64_t u = 0;
-    for (int i = 7; i >= 0; i--) {
+static uint32_t h_le(const uint8_t* p, int n) {
+    uint32_t u = 0;
+    for (int i = n - 1; i >= 0; i--) {
         u = (u << 8) | p[i];
     }
     return u;
 }
+static uint32_t h_be(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
 
-static int h_blk(int fd, uint32_t blk, uint8_t out[HBLOCK]) {
-    off_t off = (off_t)blk * HBLOCK;
-    size_t got = 0;
-    while (got < HBLOCK) {
-        ssize_t r = pread(fd, out + got, HBLOCK - got, off + (off_t)got);
-        if (r <= 0) {
-            return -1;
+typedef struct {
+    const uint8_t* d; /* whole file */
+    size_t n;
+    size_t klen;
+    uint8_t pad;           /* what a trimmed key tail stands for */
+    uint32_t nrec;         /* highest legal record, 0 = directory (offsets) */
+    uint64_t count;        /* keys seen */
+    uint8_t prev[HKEYMAX]; /* last key seen */
+    uint32_t prevrec;      /* its record */
+    int leafdepth;         /* level of the first leaf, -1 before it */
+    uint32_t lastleaf;     /* previous leaf, for the sibling chain */
+    uint32_t lastright;    /* right pointer of that leaf */
+    uint32_t tags[64];     /* directory: tag header offsets */
+    char* err;
+    size_t errsz;
+} h_walk;
+
+#define HFAIL(...)                                                                                 \
+    do {                                                                                           \
+        snprintf(w->err, w->errsz, __VA_ARGS__);                                                   \
+        return -1;                                                                                 \
+    } while (0)
+
+static int h_leaf(h_walk* w, uint32_t off, const uint8_t* n, uint32_t nk) {
+    uint32_t nfree = h_le(n + 12, 2), recmask = h_le(n + 14, 4);
+    uint32_t dupmask = n[18], trailmask = n[19];
+    uint32_t recbits = n[20], dupbits = n[21], trailbits = n[22], ebytes = n[23];
+    if (ebytes < 1 || ebytes > 8 || recbits + dupbits + trailbits != ebytes * 8) {
+        HFAIL("leaf %u: %u+%u+%u bits in %u bytes", off, recbits, dupbits, trailbits, ebytes);
+    }
+    if (recmask != (recbits >= 32 ? 0xFFFFFFFFu : (1u << recbits) - 1) ||
+        dupmask != (1u << dupbits) - 1 || trailmask != (1u << trailbits) - 1) {
+        HFAIL("leaf %u: masks do not match bit counts", off);
+    }
+    size_t end = HNODE, used = 24 + (size_t)nk * ebytes;
+    for (uint32_t i = 0; i < nk; i++) {
+        if (24 + (size_t)(i + 1) * ebytes > HNODE) {
+            HFAIL("leaf %u: entry %u outside the node", off, i);
         }
-        got += (size_t)r;
+        uint64_t e = 0;
+        for (uint32_t b = ebytes; b-- > 0;) {
+            e = (e << 8) | n[24 + (size_t)i * ebytes + b];
+        }
+        uint32_t rec = (uint32_t)(e & recmask);
+        uint32_t dup = (uint32_t)(e >> recbits) & dupmask;
+        uint32_t trail = (uint32_t)(e >> (recbits + dupbits)) & trailmask;
+        if (dup + trail > w->klen || w->klen - dup - trail > end - used || (i == 0 && dup)) {
+            HFAIL("leaf %u: entry %u overruns the node", off, i);
+        }
+        uint8_t key[HKEYMAX];
+        size_t mid = w->klen - dup - trail;
+        end -= mid;
+        memcpy(key, w->prev, dup);
+        memcpy(key + dup, n + end, mid);
+        memset(key + dup + mid, w->pad, trail);
+        if (w->nrec) {
+            if (rec < 1 || rec > w->nrec) {
+                HFAIL("leaf %u: record %u out of range 1..%u", off, rec, w->nrec);
+            }
+        } else if (w->count < 64) {
+            w->tags[w->count] = rec;
+        }
+        if (w->count) {
+            int c = memcmp(w->prev, key, w->klen);
+            if (c > 0 || (c == 0 && w->prevrec >= rec)) {
+                HFAIL("leaf %u: keys out of order at entry %u", off, i);
+            }
+        }
+        memcpy(w->prev, key, w->klen);
+        w->prevrec = rec;
+        w->count++;
+    }
+    if (nfree != end - used) {
+        HFAIL("leaf %u: free count %u, really %zu", off, nfree, end - used);
     }
     return 0;
 }
 
-/* walk one B+tree: leftmost descent + sibling chain; verify node types,
-   page bounds, entry bounds, recno range, key ordering (asc/desc) and the
-   total key count against the tag header */
-static int h_tree_walk(int fd, uint32_t nblocks, uint32_t root, int desc, uint64_t expect_keys,
-                       uint32_t nrec, char* err, size_t errsz) {
-    uint8_t buf[HBLOCK];
-    if (root == 0 || root >= nblocks) {
-        snprintf(err, errsz, "root page %u out of range", root);
+static int h_node(h_walk* w, uint32_t off, int depth) {
+    if (off % HNODE || off < HTAGHDR || (size_t)off + HNODE > w->n || depth > 32) {
+        HFAIL("node offset %u invalid", off);
+    }
+    const uint8_t* n = w->d + off;
+    uint32_t attr = h_le(n, 2), nk = h_le(n + 2, 2);
+    /* 1 root, 2 leaf; FoxPro also sets 4, whose meaning is not documented */
+    if (attr > 7 || ((attr & 1) != 0) != (depth == 0)) {
+        HFAIL("node %u: attribute %u at depth %d", off, attr, depth);
+    }
+    if (attr & 2) {
+        if (w->leafdepth >= 0 && w->leafdepth != depth) {
+            HFAIL("leaf %u at depth %d, others at %d", off, depth, w->leafdepth);
+        }
+        uint32_t want = w->leafdepth < 0 ? 0xFFFFFFFFu : w->lastleaf;
+        if (h_le(n + 4, 4) != want || (w->leafdepth >= 0 && w->lastright != off)) {
+            HFAIL("leaf %u: broken sibling chain", off);
+        }
+        w->leafdepth = depth;
+        w->lastleaf = off;
+        w->lastright = h_le(n + 8, 4);
+        return h_leaf(w, off, n, nk);
+    }
+    if (nk == 0 || 12 + nk * (w->klen + 8) > HNODE) {
+        HFAIL("node %u: %u keys", off, nk);
+    }
+    for (uint32_t i = 0; i < nk; i++) {
+        const uint8_t* e = n + 12 + i * (w->klen + 8);
+        if (h_node(w, h_be(e + w->klen + 4), depth + 1) != 0) {
+            return -1;
+        }
+        /* the entry repeats the last key below it */
+        if (memcmp(e, w->prev, w->klen) != 0 || h_be(e + w->klen) != w->prevrec) {
+            HFAIL("node %u: entry %u is not the last key of its child", off, i);
+        }
+    }
+    return 0;
+}
+
+static int h_tree(h_walk* w, uint32_t hdr) {
+    if (hdr % HNODE || (size_t)hdr + HTAGHDR > w->n) {
+        HFAIL("tag header offset %u invalid", hdr);
+    }
+    const uint8_t* h = w->d + hdr;
+    w->klen = h_le(h + 12, 2);
+    if (w->klen < 1 || w->klen > HKEYMAX || !(h[14] & 0x20) || h[15] != 1) {
+        HFAIL("tag header %u: key length %zu, options %02x, signature %02x", hdr, w->klen, h[14],
+              h[15]);
+    }
+    uint32_t forlen = h_le(h + 506, 2), keylen = h_le(h + 510, 2);
+    if (keylen < 1 || keylen + forlen > 512 || h[512 + keylen - 1] != 0) {
+        HFAIL("tag header %u: expression lengths %u, %u", hdr, keylen, forlen);
+    }
+    w->count = 0;
+    w->leafdepth = -1;
+    if (h_node(w, h_le(h, 4), 0) != 0) {
         return -1;
     }
-    uint32_t cur = root;
-    for (;;) {
-        if (h_blk(fd, cur, buf) != 0) {
-            snprintf(err, errsz, "read node %u", cur);
-            return -1;
-        }
-        uint16_t type = h_u16(buf);
-        uint16_t nk = h_u16(buf + 2);
-        if (type == 3) {
-            break; /* leaf */
-        }
-        if (type != 1 && type != 2) {
-            snprintf(err, errsz, "bad node type %u at %u", type, cur);
-            return -1;
-        }
-        if (nk == 0) {
-            snprintf(err, errsz, "empty internal node %u", cur);
-            return -1;
-        }
-        cur = h_u32(buf + 12); /* leftmost child (header field) */
-        if (cur == 0 || cur >= nblocks) {
-            snprintf(err, errsz, "child page %u out of range", cur);
-            return -1;
-        }
-    }
-    uint64_t count = 0;
-    uint32_t page = cur;
-    int guard = 0;
-    uint8_t prev[HBLOCK];
-    size_t prevlen = 0;
-    uint32_t prevrec = 0;
-    int have_prev = 0;
-    while (page) {
-        if (page >= nblocks || ++guard > (int)nblocks + 1) {
-            snprintf(err, errsz, "leaf sibling loop at %u", page);
-            return -1;
-        }
-        if (h_blk(fd, page, buf) != 0) {
-            snprintf(err, errsz, "read leaf %u", page);
-            return -1;
-        }
-        uint16_t type = h_u16(buf);
-        uint16_t nk = h_u16(buf + 2);
-        if (type != 3) {
-            snprintf(err, errsz, "non-leaf %u in leaf chain", page);
-            return -1;
-        }
-        uint32_t right = h_u32(buf + 8);
-        uint32_t left = h_u32(buf + 4);
-        if (left != 0 && left >= nblocks) {
-            snprintf(err, errsz, "left sibling %u out of range", left);
-            return -1;
-        }
-        size_t off = 16;
-        for (uint16_t i = 0; i < nk; i++) {
-            if (off + 2 > HBLOCK) {
-                snprintf(err, errsz, "entry overrun at leaf %u", page);
-                return -1;
-            }
-            uint16_t klen = h_u16(buf + off);
-            off += 2;
-            if (off + (size_t)klen + 4 > HBLOCK) {
-                snprintf(err, errsz, "entry key overrun at leaf %u", page);
-                return -1;
-            }
-            const uint8_t* key = buf + off;
-            off += klen;
-            uint32_t recno = h_u32(buf + off);
-            off += 4;
-            if (recno < 1 || recno > nrec) {
-                snprintf(err, errsz, "recno %u out of range 1..%u", recno, nrec);
-                return -1;
-            }
-            if (have_prev) {
-                size_t m = prevlen < klen ? prevlen : klen;
-                int c = memcmp(prev, key, m);
-                if (c == 0) {
-                    c = prevlen < klen ? -1 : prevlen > klen ? 1 : 0;
-                }
-                if (c == 0) {
-                    c = prevrec < recno ? -1 : prevrec > recno ? 1 : 0;
-                }
-                if (desc) {
-                    c = -c;
-                }
-                if (c > 0) {
-                    snprintf(err, errsz, "keys out of order at leaf %u entry %u", page, i);
-                    return -1;
-                }
-            }
-            if (klen > HBLOCK) {
-                snprintf(err, errsz, "key too long");
-                return -1;
-            }
-            memcpy(prev, key, klen);
-            prevlen = klen;
-            prevrec = recno;
-            have_prev = 1;
-            count++;
-        }
-        page = right;
-    }
-    if (count != expect_keys) {
-        snprintf(err, errsz, "key count %llu != header %llu", (unsigned long long)count,
-                 (unsigned long long)expect_keys);
-        return -1;
+    if (w->lastright != 0xFFFFFFFFu) {
+        HFAIL("tag header %u: last leaf has a right sibling", hdr);
     }
     return 0;
 }
@@ -1606,109 +1725,55 @@ static int h_tree_walk(int fd, uint32_t nblocks, uint32_t root, int desc, uint64
 /* validate one index file (CDX or IDX) end to end; returns tags/keys */
 static int cdxcheck_file(const char* path, uint32_t nrec, int* ntags_out, uint64_t* keys_out,
                          char* err, size_t errsz) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        snprintf(err, errsz, "open %s", path);
+    size_t n = 0;
+    char* d = read_file(path, &n);
+    if (!d || n < HTAGHDR + HNODE || n % HNODE != 0) {
+        snprintf(err, errsz, "%s: missing, or bad size %zu", path, n);
+        free(d);
         return -1;
     }
-    struct stat st;
-    if (fstat(fd, &st) != 0) {
-        snprintf(err, errsz, "fstat %s", path);
-        close(fd);
+    h_walk* w = calloc(1, sizeof(*w));
+    if (!w) {
+        free(d);
         return -1;
     }
-    if (st.st_size % HBLOCK != 0) {
-        snprintf(err, errsz, "%s: size %lld not a multiple of %d", path, (long long)st.st_size,
-                 HBLOCK);
-        close(fd);
-        return -1;
-    }
-    uint32_t nblocks = (uint32_t)(st.st_size / HBLOCK);
-    uint8_t buf[HBLOCK];
-    if (nblocks < 1 || h_blk(fd, 0, buf) != 0) {
-        snprintf(err, errsz, "%s: cannot read block 0", path);
-        close(fd);
-        return -1;
-    }
-    uint32_t sig = h_u32(buf);
-    int ntags = 0;
-    uint64_t keys = 0;
-    if (sig == HSIG_IDX) {
-        if (h_u16(buf + 4) != 1) {
-            snprintf(err, errsz, "%s: bad IDX version", path);
-            close(fd);
-            return -1;
+    w->d = (const uint8_t*)d;
+    w->n = n;
+    w->err = err;
+    w->errsz = errsz;
+    int rc, ntags = 1;
+    uint64_t keys;
+    if (w->d[14] & 0x80) { /* a tree of tag names holding header offsets */
+        w->pad = ' ';
+        rc = h_tree(w, 0);
+        ntags = (int)w->count;
+        keys = 0;
+        if (ntags > 64) {
+            snprintf(err, errsz, "too many tags for this check");
+            rc = -1;
         }
-        int desc = (h_u16(buf + 200) & 1) != 0;
-        uint32_t root = h_u32(buf + 204);
-        uint64_t nk = h_u64(buf + 208);
-        if (h_tree_walk(fd, nblocks, root, desc, nk, nrec, err, errsz) != 0) {
-            close(fd);
-            return -1;
-        }
-        ntags = 1;
-        keys = nk;
-    } else if (sig == HSIG_CDX) {
-        if (h_u16(buf + 4) != 1) {
-            snprintf(err, errsz, "%s: bad CDX version", path);
-            close(fd);
-            return -1;
-        }
-        uint32_t blk = 0;
-        int guard = 0;
-        for (;;) {
-            if (blk >= nblocks || ++guard > (int)nblocks + 1) {
-                snprintf(err, errsz, "%s: dir chain out of range/loop", path);
-                close(fd);
-                return -1;
-            }
-            if (h_blk(fd, blk, buf) != 0) {
-                snprintf(err, errsz, "%s: read dir %u", path, blk);
-                close(fd);
-                return -1;
-            }
-            if (h_u32(buf) != HSIG_CDX || h_u16(buf + 4) != 1) {
-                snprintf(err, errsz, "%s: bad dir sig at %u", path, blk);
-                close(fd);
-                return -1;
-            }
-            uint16_t n = h_u16(buf + 6);
-            uint32_t next = h_u32(buf + 8);
-            if (n > (HBLOCK - HDIR_HDR) / HTAG_HDR) {
-                snprintf(err, errsz, "%s: dir count %u too large", path, n);
-                close(fd);
-                return -1;
-            }
-            for (uint16_t i = 0; i < n; i++) {
-                const uint8_t* h = buf + HDIR_HDR + (size_t)i * HTAG_HDR;
-                int desc = (h_u16(h + 204) & 1) != 0;
-                uint32_t root = h_u32(h + 206);
-                uint64_t nk = h_u64(h + 222);
-                if (h_tree_walk(fd, nblocks, root, desc, nk, nrec, err, errsz) != 0) {
-                    close(fd);
-                    return -1;
-                }
-                ntags++;
-                keys += nk;
-            }
-            if (next == 0) {
-                break;
-            }
-            blk = next;
+        w->nrec = nrec;
+        for (int t = 0; t < ntags && rc == 0; t++) {
+            uint32_t klen = h_le(w->d + (w->tags[t] < n ? w->tags[t] : 0) + 12, 2);
+            w->pad = klen == 8 || klen == 4 ? 0 : ' '; /* binary keys, in these tests */
+            rc = h_tree(w, w->tags[t]);
+            keys += w->count;
         }
     } else {
-        snprintf(err, errsz, "%s: bad signature 0x%08x", path, sig);
-        close(fd);
-        return -1;
+        w->nrec = nrec;
+        w->pad = 0;
+        rc = h_tree(w, 0);
+        keys = w->count;
     }
-    close(fd);
+    free(w);
+    free(d);
     if (ntags_out) {
         *ntags_out = ntags;
     }
     if (keys_out) {
         *keys_out = keys;
     }
-    return 0;
+    return rc;
 }
 
 /* build a table of n records (NAME C20, SCORE N(8,2)) + fill the given tags;
@@ -1838,7 +1903,9 @@ static int cdx_mode(const char* workroot) {
     int rc = build_table(dirA, "big", 100000, tags1, exprs1, flags1, 1, &ms);
     CDXCHK(rc == R_OK, "build big.dbf + big.cdx (100k keys)");
     printf("cdx: 100k-key CDX build %.1f ms (gate < 2000 ms)\n", ms);
-    CDXCHK(ms < 2000.0, "perf gate: 100k CDX build < 2s");
+    if (!getenv("RX_NO_PERF_GATES")) { /* valgrind.yml: nothing is fast there */
+        CDXCHK(ms < 2000.0, "perf gate: 100k CDX build < 2s");
+    }
     char fA[800], dA[800];
     snprintf(fA, sizeof(fA), "%.791s/big.cdx", dirA);
     snprintf(dA, sizeof(dA), "%.791s/big.dbf", dirA);
@@ -2026,6 +2093,360 @@ static int cdx_mode(const char* workroot) {
     rm_rf(dirB);
     return bad ? 1 : 0;
 #undef CDXCHK
+}
+
+/* ---------------- shared (several programs on one table, and crashes) ----------------
+ * Everything here runs the reynard binary in processes of its own, because
+ * the locks and the crash recovery are about processes:
+ *   1. several programs append, update a counter and look up their own
+ *      records at the same time; some use transactions;
+ *   2. a program is killed inside a transaction: the next one undoes it;
+ *   3. PACK is killed at various moments: the table is either untouched or
+ *      packed, never something in between.
+ * The .cdx files are read with the checker of the cdx mode. */
+
+static int g_shared_bad;
+
+static void sh_check(int ok, const char* what) {
+    printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+    g_shared_bad += !ok;
+}
+
+static void sh_write(const char* wd, const char* name, const char* text) {
+    char path[1300];
+    snprintf(path, sizeof(path), "%s/%s", wd, name);
+    FILE* f = fopen(path, "w");
+    if (!f || fputs(text, f) < 0 || fclose(f) != 0) {
+        perror(path);
+        exit(1);
+    }
+}
+
+/* start "reynard <prg>" in wd; its output goes to <prg>.out */
+static pid_t sh_start(const char* bin, const char* wd, const char* prg) {
+    fflush(stdout); /* or the child prints it a second time */
+    pid_t pid = fork();
+    if (pid == 0) {
+        char out[300];
+        snprintf(out, sizeof(out), "%s.out", prg);
+        if (chdir(wd) != 0 || !freopen(out, "w", stdout) ||
+            dup2(STDOUT_FILENO, STDERR_FILENO) < 0) {
+            _exit(99);
+        }
+        setenv("HOME", wd, 1);
+        execl(bin, "reynard", "-t", prg, (char*)NULL);
+        _exit(127);
+    }
+    return pid;
+}
+
+/* run a program to its end; its output (caller frees) */
+static char* sh_run(const char* bin, const char* wd, const char* prg, const char* text) {
+    sh_write(wd, prg, text);
+    int status = 0;
+    waitpid(sh_start(bin, wd, prg), &status, 0);
+    char path[1300];
+    size_t n = 0;
+    snprintf(path, sizeof(path), "%s/%s.out", wd, prg);
+    char* out = read_file(path, &n);
+    return out ? out : rx_strdup("");
+}
+
+static void sh_expect(const char* bin, const char* wd, const char* prg, const char* text,
+                      const char* want, const char* what) {
+    char* out = sh_run(bin, wd, prg, text);
+    int ok = strcmp(out, want) == 0;
+    sh_check(ok, what);
+    if (!ok) {
+        printf("  wanted: %s\n  got:    %s\n", want, out);
+    }
+    free(out);
+}
+
+static void sh_wait_ms(long ms) {
+    struct timespec t = {ms / 1000, (ms % 1000) * 1000000L};
+    nanosleep(&t, NULL);
+}
+
+static void sh_index_ok(const char* wd, const char* cdx, uint32_t nrec, const char* what) {
+    char path[1300], err[300] = "";
+    int ntags = 0;
+    uint64_t keys = 0;
+    snprintf(path, sizeof(path), "%s/%s", wd, cdx);
+    int ok = cdxcheck_file(path, nrec, &ntags, &keys, err, sizeof(err)) == 0;
+    sh_check(ok, what);
+    if (!ok) {
+        printf("  %s\n", err);
+    }
+}
+
+#define SH_WRITERS 4
+#define SH_ROUNDS 25
+
+static void sh_writers(const char* bin, const char* wd) {
+    static const rx_fielddef flds[] = {{"WHO", 'N', 3, 0, 0},
+                                       {"SEQ", 'N', 6, 0, 0},
+                                       {"NM", 'C', 12, 0, 0},
+                                       {"CNT", 'N', 8, 0, 0},
+                                       {"NOTE", 'M', 10, 0, 0}};
+    char path[1300];
+    snprintf(path, sizeof(path), "%s/st.dbf", wd);
+    rx_dbf* dbf = NULL;
+    if (rx_dbf_create_full(path, flds, 5, 0xF5, 0x01, 2026, 1, 1, &dbf) != R_OK) {
+        sh_check(0, "create the shared table");
+        return;
+    }
+    rx_dbf_close(dbf);
+    free(sh_run(bin, wd, "make.prg",
+                "USE st EXCLUSIVE\nAPPEND BLANK\nINDEX ON nm TAG nm\n"
+                "INDEX ON who * 100000 + seq TAG ws\nINDEX ON seq TAG ev FOR MOD(seq, 2) = 0\n"));
+    pid_t pid[SH_WRITERS];
+    for (int w = 0; w < SH_WRITERS; w++) {
+        char prg[40], text[1500];
+        const char* begin = w % 2 ? "BEGIN TRANSACTION\n" : "";
+        const char* end = w % 2 ? "END TRANSACTION\n" : "";
+        snprintf(prg, sizeof(prg), "w%d.prg", w);
+        snprintf(text, sizeof(text),
+                 "SET TALK OFF\nSET EXCLUSIVE OFF\nSET REPROCESS TO AUTOMATIC\nUSE st SHARED\n"
+                 "FOR i = 1 TO %d\n%sAPPEND BLANK\n"
+                 "REPLACE who WITH %d, seq WITH i, nm WITH \"w%d-\" + LTRIM(STR(i))\n"
+                 "REPLACE note WITH \"memo \" + nm\n"
+                 "GO 1\nIF RLOCK()\nREPLACE cnt WITH cnt + 1\nUNLOCK\nELSE\n? \"no lock\"\nENDIF\n"
+                 "%sSET ORDER TO TAG nm\nSEEK \"w%d-\" + LTRIM(STR(i))\n"
+                 "IF NOT FOUND()\n? \"lost\", i\nENDIF\nSET ORDER TO 0\nENDFOR\n? \"done\"\n",
+                 SH_ROUNDS, begin, w, w, end, w);
+        sh_write(wd, prg, text);
+        pid[w] = sh_start(bin, wd, prg);
+    }
+    int clean = 1;
+    for (int w = 0; w < SH_WRITERS; w++) {
+        int status = 0;
+        char out[1300];
+        size_t n = 0;
+        waitpid(pid[w], &status, 0);
+        snprintf(out, sizeof(out), "%s/w%d.prg.out", wd, w);
+        char* got = read_file(out, &n);
+        if (!got || !strstr(got, "done") || strstr(got, "lost") || strstr(got, "no lock") ||
+            strstr(got, "Error")) {
+            printf("  writer %d: %s\n", w, got ? got : "(no output)");
+            clean = 0;
+        }
+        free(got);
+    }
+    sh_check(clean, "four programs write to one table at the same time");
+    char want[200];
+    snprintf(want, sizeof(want), "%d %d\n%d %d %d\n0\n", SH_WRITERS * SH_ROUNDS + 1,
+             SH_WRITERS * SH_ROUNDS, SH_WRITERS * SH_ROUNDS + 1, SH_WRITERS * SH_ROUNDS + 1,
+             SH_WRITERS * (SH_ROUNDS / 2) + 1);
+    sh_expect(
+        bin, wd, "check.prg",
+        "SET TALK OFF\nUSE st EXCLUSIVE\nGO 1\n? RECCOUNT(), cnt\nSET ORDER TO 1\na = KEYCOUNT()\n"
+        "SET ORDER TO 2\nb = KEYCOUNT()\nSET ORDER TO 3\n? a, b, KEYCOUNT()\nSET ORDER TO 0\n"
+        "COUNT FOR seq > 0 AND NOT (nm = \"w\" + LTRIM(STR(who)) + \"-\" + LTRIM(STR(seq)) "
+        "AND note = \"memo \" + nm) TO wrong\n? wrong\n",
+        want, "no record, memo or count is lost");
+    sh_index_ok(wd, "st.cdx", SH_WRITERS * SH_ROUNDS + 1, "the indexes match the records");
+}
+
+static void sh_txn_crash(const char* bin, const char* wd) {
+    free(sh_run(bin, wd, "prep.prg", "USE people EXCLUSIVE\nINDEX ON name TAG nm\n"));
+    /* the last line never ends: the program is killed there */
+    sh_write(wd, "crash.prg",
+             "SET TALK OFF\nUSE people SHARED\nBEGIN TRANSACTION\nREPLACE ALL name WITH \"Zorro\"\n"
+             "APPEND BLANK\nREPLACE name WITH \"New\"\nFLUSH\nCOPY TO ready SDF\n"
+             "DO WHILE .T.\nENDDO\n");
+    char ready[1300];
+    snprintf(ready, sizeof(ready), "%s/ready.txt", wd);
+    pid_t pid = sh_start(bin, wd, "crash.prg");
+    int tries = 0;
+    while (access(ready, F_OK) != 0 && tries++ < 1000) {
+        sh_wait_ms(10);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    sh_check(access(ready, F_OK) == 0, "a program is killed inside a transaction");
+    sh_expect(
+        bin, wd, "after.prg",
+        "SET TALK OFF\nUSE people SHARED\n? RECCOUNT()\nSCAN\n? TRIM(name)\nENDSCAN\n"
+        "SET ORDER TO TAG nm\nSEEK \"Zorro\"\n? FOUND(), KEYCOUNT()\nSEEK \"Eve\"\n? FOUND()\n",
+        "5\nAlice\nBob\nCarol\nDave\nEve\nF 5\nT\n", "the next program finds it undone");
+    char rjn[1300];
+    snprintf(rjn, sizeof(rjn), "%s/people.RJN", wd);
+    sh_check(access(rjn, F_OK) != 0, "and the journal is gone");
+    sh_index_ok(wd, "people.cdx", 5, "and the index matches");
+}
+
+#define SH_PACK_RECS 4000
+
+static void sh_pack_crash(const char* bin, const char* wd) {
+    char text[700];
+    snprintf(text, sizeof(text),
+             "SET TALK OFF\nUSE st EXCLUSIVE\nZAP\nFOR i = 1 TO %d\nAPPEND BLANK\n"
+             "REPLACE seq WITH i, note WITH \"memo \" + LTRIM(STR(i))\nENDFOR\n"
+             "DELETE FOR MOD(seq, 4) = 0\n",
+             SH_PACK_RECS);
+    free(sh_run(bin, wd, "fill.prg", text));
+    static const char* const parts[] = {"st.dbf", "st.FPT", "st.cdx"};
+    char from[1300], to[1300];
+    int bad = 0, before = 0, after = 0;
+    sh_write(wd, "pack.prg", "USE p EXCLUSIVE\nPACK\n");
+    for (int round = 0; round < 12; round++) {
+        for (int k = 0; k < 3; k++) {
+            snprintf(from, sizeof(from), "%s/%s", wd, parts[k]);
+            snprintf(to, sizeof(to), "%s/p%s", wd, parts[k] + 2);
+            copy_file(from, to);
+        }
+        pid_t pid = sh_start(bin, wd, "pack.prg");
+        sh_wait_ms(4 + 3 * round);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        char* out = sh_run(bin, wd, "look.prg",
+                           "SET TALK OFF\nUSE p EXCLUSIVE\n"
+                           "COUNT FOR note = \"memo \" + LTRIM(STR(seq)) TO good\n"
+                           "SET ORDER TO TAG ws\n? RECCOUNT() - good, KEYCOUNT() - good, good\n");
+        char all[60], packed[60];
+        snprintf(all, sizeof(all), "0 0 %d\n", SH_PACK_RECS);
+        snprintf(packed, sizeof(packed), "0 0 %d\n", SH_PACK_RECS / 4 * 3);
+        if (strcmp(out, all) == 0) {
+            before++;
+        } else if (strcmp(out, packed) == 0) {
+            after++;
+        } else {
+            printf("  killed after %d ms: %s\n", 4 + 3 * round, out);
+            bad++;
+        }
+        free(out);
+    }
+    printf("  12 times killed: %d not packed yet, %d packed\n", before, after);
+    sh_check(bad == 0, "PACK is killed: the table is either as before or packed");
+}
+
+static int shared_mode(const char* bin, const char* fixtures, const char* workroot) {
+    char absbin[1200], cwd[600], wd[1100], from[1400], to[1400];
+    if (!getcwd(cwd, sizeof(cwd))) {
+        perror("getcwd");
+        return 1;
+    }
+    snprintf(absbin, sizeof(absbin), "%s%s%s", bin[0] == '/' ? "" : cwd, bin[0] == '/' ? "" : "/",
+             bin);
+    mkdir(workroot, 0755); /* may exist */
+    snprintf(wd, sizeof(wd), "%s%s%.450s/shared-XXXXXX", workroot[0] == '/' ? "" : cwd,
+             workroot[0] == '/' ? "" : "/", workroot);
+    if (rx_mkdtemp(wd) != 0) {
+        perror("mkdtemp");
+        return 1;
+    }
+    snprintf(from, sizeof(from), "%s/people.dbf", fixtures);
+    snprintf(to, sizeof(to), "%s/people.dbf", wd);
+    copy_file(from, to);
+    sh_writers(absbin, wd);
+    sh_txn_crash(absbin, wd);
+    sh_pack_crash(absbin, wd);
+    printf("shared: %s\n", g_shared_bad ? "FAIL" : "PASS");
+    if (!g_shared_bad) {
+        rm_rf(wd);
+    }
+    return g_shared_bad ? 1 : 0;
+}
+
+/* ---------------- foxpro (files made by Visual FoxPro and Clipper) ----------------
+ * testdata/reference: Reynard has to read them, add to them, and leave indexes
+ * that still have FoxPro's layout. */
+static int foxpro_mode(const char* bin, const char* dir, const char* workroot) {
+    char absbin[1200], cwd[600], wd[1100], from[1400], to[1400];
+    if (!getcwd(cwd, sizeof(cwd))) {
+        perror("getcwd");
+        return 1;
+    }
+    snprintf(absbin, sizeof(absbin), "%s%s%s", bin[0] == '/' ? "" : cwd, bin[0] == '/' ? "" : "/",
+             bin);
+    mkdir(workroot, 0755); /* may exist */
+    snprintf(wd, sizeof(wd), "%s%s%.450s/foxpro-XXXXXX", workroot[0] == '/' ? "" : cwd,
+             workroot[0] == '/' ? "" : "/", workroot);
+    if (rx_mkdtemp(wd) != 0) {
+        perror("mkdtemp");
+        return 1;
+    }
+    static const char* const files[] = {"types.dbf",
+                                        "types.CDX",
+                                        "setup.dbf",
+                                        "setup.CDX",
+                                        "calls.dbf",
+                                        "calls.CDX",
+                                        "calls.FPT",
+                                        "cp1251.dbf",
+                                        "go-dbase/employees.dbf",
+                                        "go-dbase/employees.CDX",
+                                        "go-dbase/employees.FPT",
+                                        "go-dbase/EXPENSES.DBC",
+                                        "go-dbase/EXPENSES.DCT",
+                                        "go-dbase/EXPENSES.DCX",
+                                        "go-dbase/TEST.DBF",
+                                        "go-dbase/TEST.FPT",
+                                        "blipper/CDATA.DBF",
+                                        "blipper/CDATA.CDX",
+                                        "blipper/BYCODE.IDX"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        const char* base = strrchr(files[i], '/');
+        snprintf(from, sizeof(from), "%s/%s", dir, files[i]);
+        snprintf(to, sizeof(to), "%s/%s", wd, base ? base + 1 : files[i]);
+        copy_file(from, to);
+    }
+    sh_index_ok(wd, "calls.CDX", 16, "the checker accepts an index made by FoxPro");
+    sh_expect(absbin, wd, "read.prg",
+              "SET TALK OFF\nUSE types\n? RECCOUNT(), TAG(1), KEY(1), TRIM(contact_t2)\n"
+              "USE setup\nSET ORDER TO 1\nSCAN\n? TRIM(key_name), value\nENDSCAN\n"
+              "SEEK \"CONTACTS\"\n? FOUND(), value\n"
+              "USE calls\n? TAGCOUNT(), KEY(1), KEY(2)\nGO 4\n? call_date, TRIM(subject)\n"
+              "? LEN(notes) > 0\n",
+              "2 TYPE_ID contact_type_id Buyer\nCALLS 21\nCONTACTS 8\nCONTACT_TYPES 2\nT 8\n"
+              "2 call_id contact_id\n01/13/1994 16:10:00 Buy flavored coffees.\nT\n",
+              "Reynard reads the tables, memos and indexes");
+    sh_expect(
+        absbin, wd, "add.prg",
+        "SET TALK OFF\nUSE setup\nAPPEND BLANK\nREPLACE key_name WITH \"CITIES\", value WITH 4\n"
+        "SET ORDER TO 1\nSCAN\n? TRIM(key_name), value\nENDSCAN\n",
+        "CALLS 21\nCITIES 4\nCONTACTS 8\nCONTACT_TYPES 2\n", "and adds a record in index order");
+    sh_index_ok(wd, "setup.CDX", 4, "leaving an index in FoxPro's layout");
+    /* tags on fields whose full names only the database knows */
+    sh_expect(absbin, wd, "names.prg",
+              "SET TALK OFF\nUSE employees\n? KEY(2)\nSET ORDER TO TAG department\nSCAN\n"
+              "? TRIM(department), TRIM(lastname)\nENDSCAN\nAPPEND BLANK\n"
+              "REPLACE department WITH \"Nursery\", lastname WITH \"Pan\"\n?\nSCAN\n"
+              "?? TRIM(lastname) + \";\"\nENDSCAN\n",
+              "departmentname\nMarketing Buchanan\nPurchasing Leverling\nSales Davolio\n"
+              "Buchanan;Pan;Leverling;Davolio;\n",
+              "Reynard follows keys on long field names");
+    sh_index_ok(wd, "employees.CDX", 4, "and keeps their index right");
+    sh_expect(
+        absbin, wd, "upper.prg",
+        "SET TALK OFF\nUSE test\n? RECCOUNT(), TRIM(prodname), TRIM(desc)\n? FILE(\"test.dbf\")\n"
+        "USE expenses.dbc\n? TAGCOUNT(), RECCOUNT()\nLOCATE FOR objecttype = \"Table\"\n"
+        "? TRIM(objectname), LEN(property) > 0\n",
+        "3 TEST PRODUCT PRODUCT DESCRIPTION\nT\n2 59\nemployees T\n",
+        "file names match in any case, as in DOS; databases open as tables");
+    sh_expect(absbin, wd, "cyr.prg",
+              "SET TALK OFF\nUSE cp1251\nGO 2\n? TRIM(name)\n"
+              "REPLACE name WITH \"Аптека\"\n"
+              "USE cp1251\nGO 2\n? TRIM(name), LEN(TRIM(name))\n",
+              "больничное\nАптека 6\n", "Cyrillic text is read and written");
+    sh_expect(
+        absbin, wd, "idx.prg",
+        "SET TALK OFF\nUSE cdata\nSET ORDER TO TAG bynval\nSCAN\n?? TRIM(code) + "
+        "\";\"\nENDSCAN\n"
+        "COPY STRUCTURE TO four\nUSE four\n"
+        "APPEND BLANK\nREPLACE code WITH \"DELTA\"\nAPPEND BLANK\nREPLACE code WITH \"ALPHA\"\n"
+        "APPEND BLANK\nREPLACE code WITH \"CHARLIE\"\nAPPEND BLANK\n"
+        "REPLACE code WITH \"BRAVO\"\nSET INDEX TO bycode\n?\nSCAN\n?? TRIM(code) + "
+        "\";\"\nENDSCAN\n"
+        "SEEK \"CHARLIE\"\n? FOUND(), RECNO()\n",
+        "BRAVO;ALPHA;CHARLIE;\nALPHA;BRAVO;CHARLIE;DELTA;\nT 3\n",
+        "Reynard uses an .IDX file made by another program");
+    printf("foxpro: %s\n", g_shared_bad ? "FAIL" : "PASS");
+    if (!g_shared_bad) {
+        rm_rf(wd);
+    }
+    return g_shared_bad ? 1 : 0;
 }
 
 /* ---------------- scrcheck (M7 gate: .SCR round-trip + .RSO + codegen) ---------------- */
@@ -2660,9 +3081,7 @@ static int perf_mode(const char* workroot, const char* bin) {
     /* Sanitizer builds are exempt from the wall-clock gates (spec 11.3 gates
        target the release build; the ASan runtime alone costs >20 ms of
        startup). They still run through the same code for memory checking. */
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__) ||                            \
-    (defined(__has_feature) &&                                                                     \
-     (__has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)))
+#ifdef HARNESS_SANITIZED
     /* still smoke-run --version once so the timing helper stays exercised */
     {
         char* av[] = {(char*)"reynard", (char*)"--version", NULL};
@@ -2769,7 +3188,7 @@ static int perf_mode(const char* workroot, const char* bin) {
 
     /* 5. RSS batch: < 8 MB (spec 11.3). Sanitizer builds are exempt (ASan
        runtime alone exceeds the budget). */
-#if defined(__SANITIZE_ADDRESS__) || (defined(__has_feature) && __has_feature(address_sanitizer))
+#ifdef HARNESS_SANITIZED
     printf("perf RSS batch: SKIP (sanitizer build)\n");
 #else
     {
@@ -2794,10 +3213,16 @@ static int perf_mode(const char* workroot, const char* bin) {
 
 int main(int argc, char** argv) {
     rx_log_init();
+    /* programs under test inherit this: none may wait for the keyboard */
+    if (!freopen("/dev/null", "r", stdin)) {
+        perror("/dev/null");
+        return 1;
+    }
     if (argc >= 2 && strcmp(argv[1], "selftest") == 0) {
         int before = failures;
         selftest_mouse();
         selftest_term();
+        selftest_cfg();
         if (failures == before) {
             printf("selftest: PASS\n");
             return 0;
@@ -2829,6 +3254,12 @@ int main(int argc, char** argv) {
     }
     if (argc >= 3 && strcmp(argv[1], "cdx") == 0) {
         return cdx_mode(argv[2]);
+    }
+    if (argc >= 5 && strcmp(argv[1], "shared") == 0) {
+        return shared_mode(argv[2], argv[3], argv[4]);
+    }
+    if (argc >= 5 && strcmp(argv[1], "foxpro") == 0) {
+        return foxpro_mode(argv[2], argv[3], argv[4]);
     }
     if (argc >= 4 && strcmp(argv[1], "scrcheck") == 0) {
         return scrcheck(argv[2], argv[3]);

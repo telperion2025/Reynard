@@ -105,6 +105,7 @@ int rx_raise(rx_ctx* ctx, int code, int line, int col, const char* fmt, ...) {
         rx_format_error(e, NULL, buf, sizeof(buf));
     }
     if (!ctx->err_printed) {
+        rx_out_endline(ctx);
         fprintf(stderr, "%s\n", buf);
         ctx->err_printed = 1;
     }

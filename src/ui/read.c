@@ -314,7 +314,7 @@ int ui_read(void* ud) {
         RX_FATAL("out of memory");
     }
     for (size_t i = 0; i < n; i++) {
-        gs_init(&eds[i].ed, 0);
+        gs_init(&eds[i].ed, GS_MAXHIST);
         rx_get* g = &ctx->gets[i];
         strbuf sb;
         display_for_edit(ctx, &g->val, &sb);

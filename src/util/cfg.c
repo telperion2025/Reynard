@@ -87,6 +87,10 @@ int rx_cfg_load(rx_cfg* cfg, const char* override_path) {
         if (n == 0 || s[0] == '#') {
             continue;
         }
+        if (rx_strncasecmp(s, "SET", 3) == 0 && (s[3] == ' ' || s[3] == '\t')) {
+            add_line(&cfg->set_lines, &cfg->n_set, s); /* a SET command as typed */
+            continue;
+        }
         char* eq = strchr(s, '=');
         if (!eq) {
             warn(cfg, lineno, "expected KEY = value");
@@ -115,12 +119,22 @@ int rx_cfg_load(rx_cfg* cfg, const char* override_path) {
         } else if (rx_strcasecmp(key, "CODEPAGE_DEFAULT") == 0) {
             cfg->codepage = (int)strtol(val, NULL, 10);
         } else if (rx_strcasecmp(key, "MOUSE") == 0) {
-            snprintf(cfg->mouse, sizeof(cfg->mouse), "%s", val);
+            if (strlen(val) >= sizeof(cfg->mouse)) {
+                warn(cfg, lineno, "unknown MOUSE setting, ignored");
+            } else {
+                snprintf(cfg->mouse, sizeof(cfg->mouse), "%s", val);
+            }
         } else if (rx_strcasecmp(key, "UTF8") == 0) {
-            cfg->utf8 = (rx_strcasecmp(val, "on") == 0) ? 1 : 0;
+            if (rx_strcasecmp(val, "on") == 0) {
+                cfg->utf8 = 1;
+            } else if (rx_strcasecmp(val, "off") == 0) {
+                cfg->utf8 = 0;
+            } else {
+                warn(cfg, lineno, "UTF8 must be ON or OFF, ignored");
+            }
         } else {
-            /* Any other statement (SET ..., COLOR SCHEME, F12 = ...) is
-               replayed verbatim at startup by the language layer. */
+            /* COLOR SCHEME, function keys and SET options: applied at
+               startup by main(), see rx_cfg_command() */
             strbuf sb;
             sb_init(&sb);
             sb_printf(&sb, "%s = %s", key, val);
@@ -130,6 +144,19 @@ int rx_cfg_load(rx_cfg* cfg, const char* override_path) {
     }
     fclose(f);
     return R_OK;
+}
+
+char* rx_cfg_command(const char* line) {
+    const char* eq = strstr(line, " = ");
+    if (!eq || (rx_strncasecmp(line, "SET", 3) == 0 && (line[3] == ' ' || line[3] == '\t'))) {
+        return rx_strdup(line);
+    }
+    const char* val = eq + 3;
+    int onoff = rx_strcasecmp(val, "ON") == 0 || rx_strcasecmp(val, "OFF") == 0;
+    strbuf sb;
+    sb_init(&sb);
+    sb_printf(&sb, "SET %.*s %s%s", (int)(eq - line), line, onoff ? "" : "TO ", val);
+    return sb.buf;
 }
 
 void rx_cfg_free(rx_cfg* cfg) {

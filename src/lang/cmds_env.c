@@ -15,78 +15,94 @@
 #include "reynard/dbf.h"
 #include "util/util.h"
 
+/* ? starts a new line, ?? goes on where the last ? or ?? ended. The line stays
+   open afterwards; the next other output closes it (rx_out). */
 int rx_cmd_print(rx_ctx* ctx, rx_stmt* s, int newline) {
+    if (newline) {
+        rx_out_endline(ctx);
+    }
+    int open = ctx->line_open;
     for (size_t i = 0; i < s->nexpr; i++) {
         rval v;
         rx_rval_undef(&v);
+        ctx->line_open = 0;
         int rc = rx_eval(ctx, s->exprs[i], &v, &ctx->err);
         if (rc != R_OK) {
+            ctx->line_open = ctx->line_open ? ctx->line_open : open;
             return rc;
         }
-        if (i > 0) {
-            rx_out(ctx, " ", 1); /* comma separates ? expressions with one space */
-        }
+        rx_out_endline(ctx); /* a line that a procedure in the expression left */
         strbuf sb;
         sb_init(&sb);
         rx_vm_display(ctx, &v, &sb);
+        if (i > 0) {
+            rx_out(ctx, " ", 1); /* comma separates ? expressions with one space */
+        }
         if (sb.buf) {
             rx_out(ctx, sb.buf, sb.len);
         }
         sb_free(&sb);
         rx_rval_free(&v);
+        if (open != RX_LINE_OPEN && ctx->set.console) {
+            open = newline ? RX_LINE_OPEN : RX_LINE_PART;
+        }
     }
-    if (newline) {
-        rx_out(ctx, "\n", 1);
+    if (newline && ctx->set.console) {
+        open = RX_LINE_OPEN; /* also without an expression */
+    }
+    ctx->line_open = open;
+    return R_OK;
+}
+
+/* a[i] = v or a(i, j) = v; the subscripts come first in s->exprs */
+static int set_element(rx_ctx* ctx, rx_stmt* s, const rval* v) {
+    size_t ix[2] = {1, 0}; /* 0: no second subscript */
+    for (size_t i = 0; i < s->nidx && i < 2; i++) {
+        rval iv;
+        rx_rval_undef(&iv);
+        int rc = rx_eval(ctx, s->exprs[i], &iv, &ctx->err);
+        if (rc != R_OK) {
+            return rc;
+        }
+        double d;
+        int ok = rv_to_num(&iv, &d);
+        rx_rval_free(&iv);
+        if (!ok) {
+            return rx_raise(ctx, R_ERR_TYPE, s->line, s->col, "Array index must be numeric");
+        }
+        ix[i] = rx_array_index(d);
+    }
+    int rc = rx_array_set(ctx, s->target, ix[0], ix[1], v);
+    if (rc == R_ERR_TYPE) {
+        return rx_raise(ctx, R_ERR_TYPE, s->line, s->col, "Variable is not an array");
+    }
+    if (rc == R_ERR_RANGE) {
+        return rx_raise(ctx, R_ERR_RANGE, s->line, s->col, "Array index out of range");
+    }
+    return rc;
+}
+
+/* a value for a variable; an array gets it in every element */
+static int set_variable(rx_ctx* ctx, const char* name, const rval* v) {
+    rx_memvar* mv = rx_memvar_lookup(ctx, name);
+    if (!mv || !mv->is_array) {
+        return rx_memvar_set(ctx, name, v);
+    }
+    for (size_t i = 0; i < mv->anelem; i++) {
+        rx_rval_free(&mv->aelem[i]);
+        rx_rval_deep(&mv->aelem[i], v);
     }
     return R_OK;
 }
 
 int rx_cmd_assign(rx_ctx* ctx, rx_stmt* s) {
-    if (s->nidx > 0) {
-        /* M5 array element: a[i] = v or a[i,j] = v (index exprs first, value last) */
-        double di = 1, dj = 1;
-        for (size_t i = 0; i < s->nidx; i++) {
-            rval iv;
-            rx_rval_undef(&iv);
-            int rc = rx_eval(ctx, s->exprs[i], &iv, &ctx->err);
-            if (rc != R_OK) {
-                return rc;
-            }
-            double d;
-            int ok = rv_to_num(&iv, &d);
-            rx_rval_free(&iv);
-            if (!ok) {
-                return rx_raise(ctx, R_ERR_TYPE, s->line, s->col, "Array index must be numeric");
-            }
-            if (i == 0) {
-                di = d;
-            } else {
-                dj = d;
-            }
-        }
-        rval v;
-        rx_rval_undef(&v);
-        int rc = rx_eval(ctx, s->exprs[s->nidx], &v, &ctx->err);
-        if (rc != R_OK) {
-            return rc;
-        }
-        rc = rx_array_set(ctx, s->target, (size_t)(di < 1 ? 1 : di), (size_t)(dj < 1 ? 1 : dj), &v);
-        rx_rval_free(&v);
-        if (rc == R_ERR_TYPE) {
-            return rx_raise(ctx, R_ERR_TYPE, s->line, s->col, "Variable is not an array");
-        }
-        if (rc == R_ERR_RANGE) {
-            return rx_raise(ctx, R_ERR_RANGE, s->line, s->col, "Array index out of range");
-        }
-        return rc;
-    }
     rval v;
     rx_rval_undef(&v);
-    int rc = rx_eval(ctx, s->exprs[0], &v, &ctx->err);
+    int rc = rx_eval(ctx, s->exprs[s->nidx], &v, &ctx->err);
     if (rc != R_OK) {
         return rc;
     }
-    rc = rx_memvar_set(ctx, s->target, &v);
+    rc = s->nidx > 0 ? set_element(ctx, s, &v) : set_variable(ctx, s->target, &v);
     rx_rval_free(&v);
     return rc;
 }
@@ -95,14 +111,11 @@ int rx_cmd_store(rx_ctx* ctx, rx_stmt* s) {
     rval v;
     rx_rval_undef(&v);
     int rc = rx_eval(ctx, s->exprs[0], &v, &ctx->err);
-    if (rc != R_OK) {
-        return rc;
+    for (size_t i = 0; i < s->nstrs && rc == R_OK; i++) {
+        rc = set_variable(ctx, s->strs[i], &v);
     }
-    for (size_t i = 0; i < s->nstrs; i++) {
-        rc = rx_memvar_set(ctx, s->strs[i], &v);
-        if (rc != R_OK) {
-            break;
-        }
+    for (size_t i = 0; i < s->nkids && rc == R_OK; i++) {
+        rc = set_element(ctx, s->kids[i], &v); /* STORE 0 TO a(1), b(2) */
     }
     rx_rval_free(&v);
     return rc;

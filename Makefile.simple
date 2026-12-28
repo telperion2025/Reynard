@@ -13,12 +13,13 @@ CORE = \
 	src/term/term_script.c src/term/mouse.c \
 	src/ui/screen.c src/ui/window.c src/ui/getsay.c src/ui/cmdwin.c \
 	src/ui/menudef.c src/ui/menubar.c src/ui/statusbar.c src/ui/dialog.c \
-	src/ui/helpwin.c src/ui/browse.c src/ui/read.c src/ui/screenb.c src/ui/preview.c src/ui/rptb.c src/ui/ui.c \
+	src/ui/helpwin.c src/ui/browse.c src/ui/read.c src/ui/screenb.c src/ui/preview.c src/ui/rptb.c src/ui/scheme.c src/ui/ui.c \
 	src/data/dbf.c src/data/dbf_create.c src/data/field.c src/data/memo_fpt.c \
 	src/data/memo_dbt.c src/data/codepage.c src/data/workarea.c src/data/rlock.c \
-	src/data/journal.c src/data/scope.c src/data/copyto.c \
-	src/data/cdx.c src/data/idx.c src/data/ntx_read.c \
+	src/data/journal.c src/data/pack.c src/data/scope.c src/data/copyto.c \
+	src/data/cdx.c src/data/cdx_file.c src/data/ntx_read.c \
 	src/lang/lexer.c src/lang/parser.c src/lang/expr_compile.c src/lang/vm.c \
+	src/lang/macro.c \
 	src/lang/cmds_data.c src/lang/cmds_index.c src/lang/cmds_aggr.c src/lang/cmds_form.c src/lang/cmds_screen.c src/lang/cmds_rpt.c src/lang/cmds_menu.c src/lang/cmds_txn.c src/lang/cmds_proj.c src/lang/help.c src/lang/rpt.c src/lang/rpt_emit.c src/lang/picture.c src/lang/cmds_env.c src/lang/memvar.c src/lang/errhand.c \
 	src/lang/rxp.c src/lang/funcs_array.c \
 	src/lang/funcs_str.c src/lang/funcs_num.c src/lang/funcs_date.c \
@@ -92,6 +93,8 @@ test: all
 	./reynard-harness roundtrip testdata/gen .test-work
 	./reynard-harness rxp tests/rxp $(CURDIR)/reynard testdata/gen .test-work
 	./reynard-harness lockrace .test-work
+	./reynard-harness shared $(CURDIR)/reynard testdata/gen .test-work
+	./reynard-harness foxpro $(CURDIR)/reynard testdata/reference .test-work
 	./reynard-harness golden tests/golden $(CURDIR)/reynard testdata/gen .test-work
 	./reynard-harness browseperf .test-work $(CURDIR)/reynard
 	./reynard-harness cdx .test-work

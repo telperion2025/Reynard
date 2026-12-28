@@ -108,16 +108,18 @@ int rx_form_store(rx_ctx* ctx, rx_get* g) {
         if (rx_dbf_field_index(dbf, g->var, &idx) != R_OK) {
             return R_ERR_FIELD;
         }
-        int rc = rx_dbf_put(dbf, idx, &g->val);
-        if (rc != R_OK) {
-            return rc;
-        }
-        rc = rx_flush(dbf);
-        if (rc != R_OK) {
-            return rc;
-        }
         uint32_t recno;
         rx_dbf_recno(dbf, &recno);
+        int rc = rx_autolock(dbf, recno);
+        if (rc == R_OK) {
+            rc = rx_dbf_put(dbf, idx, &g->val);
+        }
+        if (rc == R_OK) {
+            rc = rx_flush(dbf);
+        }
+        if (rc != R_OK) {
+            return rc;
+        }
         return rx_index_maintain_rec(ctx, dbf, recno); /* M6 maintenance */
     }
     return rx_memvar_set(ctx, g->var, &g->val);

@@ -14,3 +14,7 @@ ZAP, and index-keyed SET RELATION; funcs_db.c gained ORDER/TAG/TAGCOUNT/CDX/
 MDX/NDX/KEY/KEYCOUNT/TARGET/RELATION/FILTER. Tag key expressions are stored as
 text in CDX headers and re-compiled once per session (rx_idxexpr registry in
 rx_ctx) for REINDEX and per-record maintenance.
+
+macro.c expands & each time a statement runs; rx_command_finish() in
+cmds_index.c, called after every statement, writes changed indexes and
+rebuilds one that a crashed program left out of date.

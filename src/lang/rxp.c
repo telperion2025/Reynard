@@ -7,9 +7,8 @@
  * Format "RXP1": magic(4) | version u32 | sha256[32] of the raw .prg source |
  * u64 stmt count | serialized statement list. All integers little-endian,
  * fixed-width, so the same source always produces byte-identical .RXP files
- * (the M5 byte-reproducibility gate). The serialized AST is the
- * post-macro-expansion tree; macro expansion therefore happens at compile
- * time for cached programs (recorded in docs/DEVIATIONS.md).
+ * (the M5 byte-reproducibility gate). Lines with & macros are stored as text
+ * and expanded each time they run, as they are without the cache.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -27,7 +26,7 @@
 #include "util/util.h"
 
 #define RXP_MAGIC "RXP1"
-#define RXP_VERSION 1u
+#define RXP_VERSION 2u
 
 /* ============================ writer ============================ */
 
@@ -140,6 +139,7 @@ static void w_stmt(strbuf* b, const rx_stmt* s) {
         wstr(b, s->clauses[i].key);
         wstr(b, s->clauses[i].word);
         w_expr(b, s->clauses[i].e);
+        wstr(b, s->clauses[i].text);
     }
     w64(b, (uint64_t)s->nexpr);
     for (size_t i = 0; i < s->nexpr; i++) {
@@ -148,6 +148,8 @@ static void w_stmt(strbuf* b, const rx_stmt* s) {
     w64(b, (uint64_t)s->ncond);
     w64(b, (uint64_t)s->nidx);
     wstr(b, s->raw);
+    wstr(b, s->keytext);
+    wstr(b, s->auxtext);
     w64(b, (uint64_t)s->nbcols);
     for (size_t i = 0; i < s->nbcols; i++) {
         const rx_bcol* c = &s->bcols[i];
@@ -195,7 +197,11 @@ static void w_expr(strbuf* b, const rx_expr* e) {
 typedef struct {
     const uint8_t *p, *end;
     int bad;
+    int depth; /**< nesting of the statement or expression being read */
 } rd;
+
+/* deeper than any program the parser accepts */
+#define MAX_DEPTH 1500
 
 static uint8_t r8(rd* r) {
     if (r->bad || r->end - r->p < 1) {
@@ -218,6 +224,17 @@ static uint32_t r32(rd* r) {
 static uint64_t r64(rd* r) {
     uint64_t lo = r32(r), hi = r32(r);
     return lo | (hi << 32);
+}
+
+/* number of items that follow; each takes at least one byte, so a larger number
+   than there are bytes left is damage (and must not be allocated) */
+static size_t rcount(rd* r) {
+    uint64_t n = r64(r);
+    if (r->bad || n > (uint64_t)(r->end - r->p)) {
+        r->bad = 1;
+        return 0;
+    }
+    return (size_t)n;
 }
 
 static double rdbl(rd* r) {
@@ -338,7 +355,9 @@ static int r_rval(rd* r, rval* v) {
 
 static int r_expr(rd* r, rx_expr** out);
 
-static int r_stmt(rd* r, rx_stmt* s) {
+static int r_stmt(rd* r, rx_stmt* s);
+
+static int r_stmt_in(rd* r, rx_stmt* s) {
     memset(s, 0, sizeof(*s));
     s->kind = (st_kind)r32(r);
     s->line = (int32_t)r32(r);
@@ -352,11 +371,11 @@ static int r_stmt(rd* r, rx_stmt* s) {
         snprintf(s->target, sizeof(s->target), "%s", t);
         free(t);
     }
-    uint64_t n = r64(r);
-    if (r->bad || n > (1u << 20)) {
+    size_t n = rcount(r);
+    if (r->bad) {
         return R_ERR_DBF_BADRXP;
     }
-    s->nstrs = (size_t)n;
+    s->nstrs = n;
     if (n) {
         s->strs = calloc(n, sizeof(char*));
         if (!s->strs) {
@@ -366,11 +385,11 @@ static int r_stmt(rd* r, rx_stmt* s) {
             s->strs[i] = rstr(r);
         }
     }
-    n = r64(r);
-    if (r->bad || n > (1u << 20)) {
+    n = rcount(r);
+    if (r->bad) {
         return R_ERR_DBF_BADRXP;
     }
-    s->nclause = (size_t)n;
+    s->nclause = n;
     if (n) {
         s->clauses = calloc(n, sizeof(rx_clause));
         if (!s->clauses) {
@@ -390,13 +409,14 @@ static int r_stmt(rd* r, rx_stmt* s) {
             if (r_expr(r, &s->clauses[i].e) != R_OK) {
                 return R_ERR_DBF_BADRXP;
             }
+            s->clauses[i].text = rstr(r);
         }
     }
-    n = r64(r);
-    if (r->bad || n > (1u << 20)) {
+    n = rcount(r);
+    if (r->bad) {
         return R_ERR_DBF_BADRXP;
     }
-    s->nexpr = (size_t)n;
+    s->nexpr = n;
     if (n) {
         s->exprs = calloc(n, sizeof(rx_expr*));
         if (!s->exprs) {
@@ -411,11 +431,16 @@ static int r_stmt(rd* r, rx_stmt* s) {
     s->ncond = (size_t)r64(r);
     s->nidx = (size_t)r64(r);
     s->raw = rstr(r);
-    n = r64(r);
-    if (r->bad || n > (1u << 20)) {
+    s->keytext = rstr(r);
+    s->auxtext = rstr(r);
+    if (s->ncond > s->nexpr || s->nidx > s->nexpr) {
         return R_ERR_DBF_BADRXP;
     }
-    s->nbcols = (size_t)n;
+    n = rcount(r);
+    if (r->bad) {
+        return R_ERR_DBF_BADRXP;
+    }
+    s->nbcols = n;
     if (n) {
         s->bcols = calloc(n, sizeof(rx_bcol));
         if (!s->bcols) {
@@ -452,21 +477,22 @@ static int r_stmt(rd* r, rx_stmt* s) {
             c->fldidx = (size_t)r64(r);
         }
     }
-    n = r64(r);
-    if (r->bad || n > (1u << 20)) {
+    n = rcount(r);
+    if (r->bad) {
         return R_ERR_DBF_BADRXP;
     }
-    s->nkids = (size_t)n;
     if (n) {
         s->kids = calloc(n, sizeof(rx_stmt*));
         if (!s->kids) {
             RX_FATAL("out of memory");
         }
-        for (size_t i = 0; i < s->nkids; i++) {
-            s->kids[i] = calloc(1, sizeof(rx_stmt));
-            if (!s->kids[i]) {
+        while (s->nkids < n) {
+            rx_stmt* kid = calloc(1, sizeof(rx_stmt));
+            if (!kid) {
                 RX_FATAL("out of memory");
             }
+            size_t i = s->nkids++;
+            s->kids[i] = kid;
             if (r_stmt(r, s->kids[i]) != R_OK) {
                 return R_ERR_DBF_BADRXP;
             }
@@ -475,7 +501,18 @@ static int r_stmt(rd* r, rx_stmt* s) {
     return r->bad ? R_ERR_DBF_BADRXP : R_OK;
 }
 
-static int r_expr(rd* r, rx_expr** out) {
+static int r_stmt(rd* r, rx_stmt* s) {
+    if (++r->depth > MAX_DEPTH) {
+        r->bad = 1;
+        memset(s, 0, sizeof(*s));
+        return R_ERR_DBF_BADRXP;
+    }
+    int rc = r_stmt_in(r, s);
+    r->depth--;
+    return rc;
+}
+
+static int r_expr_in(rd* r, rx_expr** out) {
     *out = NULL;
     if (r8(r) == 0) {
         return r->bad ? R_ERR_DBF_BADRXP : R_OK;
@@ -507,12 +544,12 @@ static int r_expr(rd* r, rx_expr** out) {
         rx_expr_free(e);
         return R_ERR_DBF_BADRXP;
     }
-    uint64_t n = r64(r);
-    if (r->bad || n > (1u << 20)) {
+    size_t n = rcount(r);
+    if (r->bad) {
         rx_expr_free(e);
         return R_ERR_DBF_BADRXP;
     }
-    e->nargs = (size_t)n;
+    e->nargs = n;
     if (n) {
         e->args = calloc(n, sizeof(rx_expr*));
         if (!e->args) {
@@ -525,8 +562,27 @@ static int r_expr(rd* r, rx_expr** out) {
             }
         }
     }
+    int whole = !((e->kind == EX_BIN && (!e->l || !e->r)) || (e->kind == EX_UN && !e->r));
+    for (size_t i = 0; i < e->nargs; i++) {
+        whole = whole && e->args[i];
+    }
+    if (r->bad || !whole) {
+        rx_expr_free(e);
+        return R_ERR_DBF_BADRXP;
+    }
     *out = e;
-    return r->bad ? R_ERR_DBF_BADRXP : R_OK;
+    return R_OK;
+}
+
+static int r_expr(rd* r, rx_expr** out) {
+    *out = NULL;
+    if (++r->depth > MAX_DEPTH) {
+        r->bad = 1;
+        return R_ERR_DBF_BADRXP;
+    }
+    int rc = r_expr_in(r, out);
+    r->depth--;
+    return rc;
 }
 
 /* ============================ cache file I/O ============================ */
@@ -546,7 +602,7 @@ static int rxp_save(const char* path, const uint8_t hash[32], const rx_stmt* stm
         b.len = 0;
     }
     char tmp[700];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", path, (long)getpid()); /* others may save it too */
     FILE* f = fopen(tmp, "wb");
     if (!f) {
         sb_free(&b);
@@ -598,21 +654,23 @@ int rx_rxp_unpack(const char* buf, size_t n, const uint8_t hash[32], rx_stmt** o
     if (!buf || !hash || !out || !nout) {
         return R_ERR_RANGE;
     }
-    rd r = {(const uint8_t*)buf, (const uint8_t*)buf + n, 0};
-    if (n < 4 + 4 + 32 || memcmp(buf, RXP_MAGIC, 4) != 0 || r32(&r) != RXP_VERSION ||
-        memcmp(r.p, hash, 32) != 0) {
+    if (n < 4 + 4 + 32 || memcmp(buf, RXP_MAGIC, 4) != 0) {
+        return R_ERR_DBF_BADRXP;
+    }
+    rd r = {(const uint8_t*)buf + 4, (const uint8_t*)buf + n, 0, 0};
+    if (r32(&r) != RXP_VERSION || memcmp(r.p, hash, 32) != 0) {
         return R_ERR_DBF_BADRXP;
     }
     r.p += 32;
-    uint64_t ns = r64(&r);
-    if (r.bad || ns > (1u << 20)) {
+    size_t ns = rcount(&r);
+    if (r.bad) {
         return R_ERR_DBF_BADRXP;
     }
     rx_stmt* stmts = calloc(ns ? ns : 1, sizeof(rx_stmt));
     if (!stmts) {
         RX_FATAL("out of memory");
     }
-    for (size_t i = 0; i < (size_t)ns; i++) {
+    for (size_t i = 0; i < ns; i++) {
         if (r_stmt(&r, &stmts[i]) != R_OK) {
             for (size_t j = 0; j <= i; j++) {
                 rx_stmt_free(&stmts[j]);
@@ -622,14 +680,14 @@ int rx_rxp_unpack(const char* buf, size_t n, const uint8_t hash[32], rx_stmt** o
         }
     }
     if (r.bad || r.p != r.end) {
-        for (size_t i = 0; i < (size_t)ns; i++) {
+        for (size_t i = 0; i < ns; i++) {
             rx_stmt_free(&stmts[i]);
         }
         free(stmts);
         return R_ERR_DBF_BADRXP;
     }
     *out = stmts;
-    *nout = (size_t)ns;
+    *nout = ns;
     return R_OK;
 }
 

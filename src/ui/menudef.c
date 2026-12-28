@@ -36,6 +36,7 @@ static void trace(const char* menu, const char* item) {
     }
     char line[300];
     snprintf(line, sizeof(line), "%s > %s\n", menu, item);
+    rx_out_endline(ui->ctx);
     cmdwin_out(ui->cmd, line, strlen(line));
     ui_set_msg(ui, "%s > %s", menu, item);
     ui->dirty = 1;
@@ -377,6 +378,7 @@ static int act_win_clear(rx_ctx* ctx) {
         }
         ui->cmd->nlines = 0;
         ui->cmd->npend = 0;
+        ui->ctx->line_open = 0;
         ui->dirty = 1;
         trace("Window", "Clear");
     }

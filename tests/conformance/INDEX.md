@@ -93,12 +93,23 @@ by CI (`.github/workflows/ci.yml` conformance-index job).
 | 86_picture_numeric | §9.2 M7 TRANSFORM/PICTURE numeric templates: 9/# fill+space-pad, comma slots, $, neg sign slot, *** overflow, @B left, decimals |
 | 87_picture_char | §9.2 M7 char/logical/date templates: !!!, XXX, @!, @R literals, L, @D/@E dates |
 | 88_say_batch | §9.2 M7 @ SAY in batch prints one line per SAY (DEVIATIONS #47), SAY-side PICTURE |
-| 89_read_noui |
-| 90_generate_screen |
+| 89_read_noui | §9.2 M7 READ with pending GETs and no UI → error 601 (App. D) |
+| 90_generate_screen | §9.2 M7 GENERATE SCREEN case TO out.prg (codegen from .SCR sibling), TYPE out.prg snapshot, MODIFY SCREEN recompiles .RSO (builder round-trip) |
 | 91_report_form | §9.3 M8 REPORT FORM TO FILE (text emitter: title/page header/groups/vars), PLAIN+HEADING+FOR+RANGE, SUMMARY |
 | 92_label_form | §9.4 M8 LABEL FORM TO FILE (one label per page), FOR clause |
-| 93_create_modify | §9.3 M8 CREATE/MODIFY REPORT+LABEL in batch (empty form write + canonical re-save round-trip), TYPE snapshot | §9.2 M7 GENERATE SCREEN case TO out.prg (codegen from .SCR sibling), TYPE out.prg snapshot, MODIFY SCREEN recompiles .RSO (builder round-trip) | §9.2 M7 READ with pending GETs and no UI → error 601 (App. D) |
+| 93_create_modify | §9.3 M8 CREATE/MODIFY REPORT+LABEL in batch (empty form write + canonical re-save round-trip), TYPE snapshot |
 | 94_menu_batch | \u00a79.5 M9 DEFINE MENU/PAD/POPUP/BAR + ON PAD/ON SELECTION, ACTIVATE MENU m PAD p fires the pad command in batch, SHOW/DEACTIVATE/RELEASE |
 | 95_txn_commit_rollback | \u00a78.6 M9 BEGIN TRANSACTION/REPLACE/ROLLBACK restores the before-image; END TRANSACTION commits it (people.dbf fixture) |
 | 96_build_project | \u00a79.6 M9 BUILD PROJECT mini FROM case.rpj -> mini.rpp + launcher; SET PROCEDURE TO mini.rpp; DO hello finds the procedure packed in the .rpp |
 | 97_on_key_label | \u00a79.7 M9 ON KEY LABEL F1 <cmd> / DO proc binds, bare ON KEY LABEL F1 clears (stored for the UI dispatcher) |
+| 98_operators | §7.3 = with SET EXACT OFF/ON (right side decides, blanks), INLIST follows EXACT, NOT binds looser than =, ! # <> !=, MOD/% take the sign of the divisor, - moves blanks to the end, EMPTY |
+| 99_text_functions | §7.6 LEN/LEFT/RIGHT/SUBSTR/AT/PADL/PADR/STUFF/LIKE count characters (UTF-8), UPPER/LOWER/PROPER beyond ASCII, TRIM keeps leading blanks, IS* test the first character, STR decimals and overflow |
+| 100_dates | §7.6 DOW/CDOW on known days, date arithmetic over month ends, GOMONTH clamps, impossible and empty dates |
+| 101_parameters | §7.4 PARAMETERS in procedures and functions (also after a comment), PRIVATE, assignment to the caller's variable, functions without RETURN give .T. |
+| 102_macros_blocks | §7.3 & expanded each time a line runs: inside loops, in DO WHILE / ELSEIF / CASE headers, name ended by a dot, not in comments or strings |
+| 103_line_continuation | §7.1 lines continued with ;, also before a comment and inside a condition |
+| 104_use_areas | §8.1 USE replaces the table in its area, IN 0 takes the lowest free area and does not select it, USED() ignores case, fields hide variables of the same name (m. and m-> reach them) |
+| 105_err_in_function | §7.4 an error inside a function is reported once, with the line in the function |
+| 106_seek_case | §8.4 SEEK is case-sensitive, matches the start of the key with EXACT OFF and the whole key with EXACT ON |
+| 107_foxpro_forms | §8.6 REPLACE with FOR/ALL after the fields, SCATTER TO / GATHER FROM an array without the word ARRAY, SCATTER MEMVAR MEMO, zero bytes in text |
+| 108_arrays_print | §7.1 §7.5 arrays with ( ) and [ ] in DIMENSION/DECLARE/PUBLIC/STORE/assignment, one subscript for a table, a = x fills an array, new elements are .F.; ?? continues the line of ?; variables named like commands |

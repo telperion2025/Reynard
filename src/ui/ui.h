@@ -24,6 +24,15 @@ extern "C" {
  */
 int rx_ui_run(rx_ctx* ctx, const term_backend* tb);
 
+/**
+ * Change screen colors with a FoxPro color scheme: scheme is its number,
+ * pairs its color pairs ("W+/B, W+/BG, ..."; an empty pair keeps the old
+ * color). Schemes 1, 3, 4, 5, 8 and 10 color something in Reynard, the others
+ * up to 24 are accepted and unused. Returns R_ERR_RANGE or R_ERR_SYNTAX, with
+ * nothing changed, when the scheme does not exist or a color is not one.
+ */
+int rx_ui_color_scheme(int scheme, const char* pairs);
+
 #ifdef __cplusplus
 }
 #endif

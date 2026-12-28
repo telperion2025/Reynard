@@ -22,7 +22,9 @@ jobs:
           cmake --build build-vg -j 2
       - name: valgrind selftest + conformance + roundtrip + cdx + golden
         run: |
-          VG="valgrind --error-exitcode=99 --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all -q"
+          # most of the program runs in the reynard processes the harness starts
+          VG="valgrind --trace-children=yes --error-exitcode=99 --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all -q"
+          export RX_NO_PERF_GATES=1
           mkdir -p .vg-work
           $VG ./build-vg/reynard-harness selftest
           $VG ./build-vg/reynard-harness conformance tests/conformance \

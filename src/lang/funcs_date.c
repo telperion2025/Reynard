@@ -8,6 +8,7 @@
  */
 #include "lang/funcs.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,6 +122,11 @@ static int f_seconds(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err*
     return R_OK;
 }
 
+/* 0 = Sunday; day 0 of rx_julian, 1970-01-01, was a Thursday */
+static int weekday(long j) {
+    return (int)(((j + 4) % 7 + 7) % 7);
+}
+
 static int d_part(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* err, int part,
                   const char* nm) {
     if (f_argc(err, argc, 1, nm) != 0) {
@@ -130,6 +136,14 @@ static int d_part(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* er
     int rc = arg_date(&argv[0], &d, err);
     if (rc != R_OK) {
         return rc;
+    }
+    if (d.y == 0) { /* the empty date: no name, and 0 for the numbers */
+        if (part == 4 || part == 5) {
+            f_str(out, rx_strdup(""), 0);
+        } else {
+            f_num(c, out, 0);
+        }
+        return R_OK;
     }
     switch (part) {
     case 0:
@@ -142,22 +156,14 @@ static int d_part(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* er
         f_num(c, out, d.d);
         break;
     case 3: { /* DOW: 1 = Sunday */
-        long j = rx_julian(d.y, d.m, d.d);
-        long dow = (j + 1) % 7;
-        if (dow < 0) {
-            dow += 7;
-        }
+        int dow = weekday(rx_julian(d.y, d.m, d.d));
         f_num(c, out, (double)(dow + 1));
         break;
     }
     case 4: { /* CDOW */
         static const char* names[] = {"Sunday",   "Monday", "Tuesday", "Wednesday",
                                       "Thursday", "Friday", "Saturday"};
-        long j = rx_julian(d.y, d.m, d.d);
-        long dow = (j + 1) % 7;
-        if (dow < 0) {
-            dow += 7;
-        }
+        int dow = weekday(rx_julian(d.y, d.m, d.d));
         f_str(out, rx_strdup(names[dow]), strlen(names[dow]));
         break;
     }
@@ -175,11 +181,7 @@ static int d_part(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* er
     case 7: { /* WEEK: week 1 contains Jan 1, weeks start Sunday */
         long jan1 = rx_julian(d.y, 1, 1);
         long cur = rx_julian(d.y, d.m, d.d);
-        long dow_jan1 = (jan1 + 1) % 7;
-        if (dow_jan1 < 0) {
-            dow_jan1 += 7;
-        }
-        f_num(c, out, (double)((cur - jan1 + dow_jan1) / 7 + 1));
+        f_num(c, out, (double)((cur - jan1 + weekday(jan1)) / 7 + 1));
         break;
     }
     default:
@@ -231,7 +233,7 @@ static int f_dtos(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* er
     }
     char buf[48];
     if (d.y == 0) {
-        snprintf(buf, sizeof(buf), "00000000");
+        snprintf(buf, sizeof(buf), "%8s", "");
     } else {
         snprintf(buf, sizeof(buf), "%04d%02d%02d", d.y, d.m, d.d);
     }
@@ -268,17 +270,13 @@ static int f_ctod(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* er
         return err->code;
     }
     r_date d;
-    int rc = arg_date(&argv[0], &d, err);
-    if (rc != R_OK) {
-        /* FoxPro CTOD("") is the empty date, not an error */
-        const char* s;
-        size_t n;
-        if (rv_to_str(&argv[0], &s, &n) && n == 0) {
-            memset(&d, 0, sizeof(d));
-            f_date(out, d);
-            return R_OK;
+    if (arg_date(&argv[0], &d, err) != R_OK) {
+        if (argv[0].t != RX_T_C) {
+            return err->code;
         }
-        return rc;
+        /* text that is no date gives the empty date, not an error */
+        memset(err, 0, sizeof(*err));
+        memset(&d, 0, sizeof(d));
     }
     f_date(out, d);
     (void)c;
@@ -301,13 +299,18 @@ static int f_gomonth(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err*
         snprintf(err->msg, sizeof(err->msg), "GOMONTH() expects numeric months");
         return err->code;
     }
-    long total = (long)d.y * 12 + (d.m - 1) + (long)k;
+    if (d.y == 0) {
+        f_date(out, d);
+        return R_OK;
+    }
+    long total = (long)d.y * 12 + (d.m - 1) + (fabs(k) < 200000 ? (long)k : 200000);
+    if (total < 12 || total >= 10000 * 12) {
+        err->code = R_ERR_RANGE;
+        snprintf(err->msg, sizeof(err->msg), "GOMONTH() date out of range");
+        return err->code;
+    }
     long y = total / 12;
     long m = total % 12 + 1;
-    if (m < 1) {
-        m += 12;
-        y -= 1;
-    }
     int dd = d.d;
     static const int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     int leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
@@ -333,7 +336,10 @@ static int f_mdy(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* err
                                  "May",       "June",     "July",     "August",
                                  "September", "October",  "November", "December"};
     char buf[32];
-    snprintf(buf, sizeof(buf), "%s %02d, %04d", mons[d.m - 1], d.d, d.y);
+    buf[0] = '\0';
+    if (d.y != 0) {
+        snprintf(buf, sizeof(buf), "%s %02d, %04d", mons[d.m - 1], d.d, d.y);
+    }
     f_str(out, rx_strdup(buf), strlen(buf));
     (void)c;
     return R_OK;
@@ -352,7 +358,10 @@ static int f_dmy(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* err
                                  "May",       "June",     "July",     "August",
                                  "September", "October",  "November", "December"};
     char buf[32];
-    snprintf(buf, sizeof(buf), "%02d %s %04d", d.d, mons[d.m - 1], d.y);
+    buf[0] = '\0';
+    if (d.y != 0) {
+        snprintf(buf, sizeof(buf), "%02d %s %04d", d.d, mons[d.m - 1], d.y);
+    }
     f_str(out, rx_strdup(buf), strlen(buf));
     (void)c;
     return R_OK;

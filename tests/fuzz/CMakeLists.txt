@@ -5,14 +5,25 @@ if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
     return()
 endif()
 
-add_executable(fuzz_dbf fuzz_dbf.c)
-target_link_libraries(fuzz_dbf PRIVATE reynard_core)
-target_compile_options(fuzz_dbf PRIVATE -fsanitize=fuzzer,undefined -g)
-target_link_options(fuzz_dbf PRIVATE -fsanitize=fuzzer,undefined)
+# without this the library under test gives the fuzzer no coverage to steer by
+target_compile_options(reynard_core PRIVATE -fsanitize=fuzzer-no-link)
+target_link_options(reynard PRIVATE -fsanitize=fuzzer-no-link)
 
-add_custom_target(fuzz-corpus
-    COMMAND ${CMAKE_COMMAND} -E make_directory fuzz-corpus
-    COMMAND fuzz_dbf ${CMAKE_CURRENT_SOURCE_DIR}/../../testdata/gen/fuzz-seeds
-            -runs=100000 -artifact_prefix=fuzz-corpus/
-    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    COMMENT "Run fuzz_dbf against the seed corpus (CI fuzzing job)")
+set(RX_FUZZERS dbf memo index journal rxp rpp prg)
+foreach(_t ${RX_FUZZERS})
+    add_executable(fuzz_${_t} fuzz_${_t}.c)
+    target_link_libraries(fuzz_${_t} PRIVATE reynard_core)
+    target_compile_definitions(fuzz_${_t} PRIVATE
+        RX_FIXTURES="${CMAKE_SOURCE_DIR}/testdata/gen")
+    target_compile_options(fuzz_${_t} PRIVATE -fsanitize=fuzzer,undefined -g)
+    target_link_options(fuzz_${_t} PRIVATE -fsanitize=fuzzer,undefined)
+    list(APPEND RX_FUZZ_TARGETS fuzz_${_t})
+endforeach()
+
+# starting corpus for all of them, in fuzz-seeds/<target>
+add_custom_target(fuzz-seeds
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/make_seeds.sh $<TARGET_FILE:reynard>
+            ${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds
+    DEPENDS reynard
+    COMMENT "Write the fuzzing seeds")
+add_custom_target(fuzzers DEPENDS ${RX_FUZZ_TARGETS} fuzz-seeds)

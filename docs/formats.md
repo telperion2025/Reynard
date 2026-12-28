@@ -13,15 +13,17 @@ All integers little-endian.
 | Offset | Size | Meaning |
 | --- | --- | --- |
 | 0 | 1 | version byte: 0x02 dBase II (v1.1), 0x03 dBase III+/Clipper, 0x04 dBase IV, 0x30 FoxPro, 0x31/0x32 VFP, 0x83/0x8B/0xF5 with memo |
-| 1 | 3 | last update YYMMDD (binary) |
+| 1 | 3 | last update YYMMDD (binary); the year counts from 1900, in Visual FoxPro tables it is the two-digit year |
 | 4 | 4 | record count |
 | 8 | 2 | header size (bytes) |
 | 10 | 2 | record size (bytes) |
-| 12 | 20 | reserved (byte 28 = transaction flag, byte 29 = language driver / code page mark) |
+| 12 | 20 | reserved (byte 28 = 1 when the table has a structural .CDX, byte 29 = language driver / code page mark, byte 30 = Reynard transaction stamp, see 3a) |
 
 **Field descriptor (32 bytes each, starting at offset 32, terminated by 0x0D):**
 name[11] (NUL-padded), type char at 11, data address at 12 (4, ignored on
-read), length at 16, decimal count at 17, rest reserved.
+read), length at 16, decimal count at 17, flags at 18 (Visual FoxPro), rest
+reserved. Versions 0x30-0x32 have 263 more bytes after the 0x0D (the name of
+the database the table belongs to); they are kept as they are.
 
 **Record:** 1 delete flag (0x20 intact, 0x2A deleted) + raw field bytes,
 contiguous. File ends with 0x1A.
@@ -34,15 +36,14 @@ contiguous. File ends with 0x1A.
 | N/F | right-aligned ASCII, len 1-20, dec 0-15; all-blank = 0 |
 | D | 8 ASCII `YYYYMMDD`; all spaces = empty date |
 | L | 1 byte: `YyTt` true, `NnFf` false, else unset |
-| M/G/P | 10 ASCII digits: FPT/DBT block number |
+| M/G/P | 10 ASCII digits: FPT/DBT block number (4-byte LE integer in Visual FoxPro tables) |
 | I | 4-byte LE int32 |
 | Y | 8-byte LE int64 scaled by 10000 |
 | B | 8-byte IEEE double |
 | T | 4-byte LE julian day + 4-byte LE milliseconds since midnight |
 
 **Code page marks (byte 29):** 0x00 none, 0x01 CP437, 0x02 CP850,
-0x03/0x57/0xC8 CP1252, 0x64 CP852 (table pending — no conversion +
-warning, see DEVIATIONS), 0x65 CP866. Unknown marks: no conversion, one
+0x03/0x57 CP1252, 0x64 CP852, 0x65 CP866, 0xC8 CP1250, 0xC9 CP1251. Unknown marks: no conversion, one
 warning. `SET CODEPAGE` / `REYNARD_CODEPAGE` override session conversion.
 Character data converts at the DBF boundary; UTF-8 internally.
 
@@ -69,14 +70,38 @@ append-per-write for compatibility — data + 0x1A, zero-padded to the
 
 ## 3a. RJN transaction journal (§8.6)
 
-`<dbfstem>.RJN`, created by BEGIN TRANSACTION: magic `RJN1`, then entries
-of 1 tag byte + payload: `R` u32le recno + rec_size raw bytes (record
-before-image), `H` 32 raw header bytes, `A` u32le recno (appended record),
-`M` u32le blk + u32le has_payload + u32le oldn + oldn bytes + i64le old
-memo file size, `C` commit marker. DBF header byte 30 is the
-incomplete-transaction stamp: set at BEGIN, cleared at COMMIT; on open,
-a set stamp with an existing sidecar triggers automatic rollback
-(complete-or-rollback, §8.6). PACK/ZAP are refused inside a transaction.
+`<dbfstem>.RJN`, created by BEGIN TRANSACTION: magic `RJN2`, then entries of a
+tag byte, u32le payload length, u32le checksum and the payload. Reading stops
+at the first entry that is cut short or fails its checksum.
+
+- `R` u32le recno, u32le count, then that many records as they were
+- `A` u32le recno of the first appended record
+- `S` i64le memo file size and the 512-byte memo header
+- `M` i64le memo file offset and the bytes that were there
+- `C` commit marker
+
+An entry is on disk before the write it protects. DBF header byte 30 is set
+while a transaction runs. A table with the stamp and without a live owner (see
+3b) is rolled back when it is next opened for writing, or by the next writer
+that has it open; with the commit marker the changes are kept. `RJN1` journals
+of version 1.0.0 are still rolled back. PACK/ZAP are refused inside a
+transaction.
+
+PACK and ZAP write complete new files, `<table>.RPK` and `<memo>.RPK`, then a
+`RJP1` marker in `<dbfstem>.RJN`, then rename the new files over the old ones.
+The next open finishes the renames when it finds the marker, and ignores
+leftover `.RPK` files without one.
+
+## 3b. Locks (§8.5)
+
+Advisory fcntl byte-range locks on the DBF file. Record n is locked at offset
+100000000 + n; FLOCK covers byte 0 and all record offsets. Just below the
+record range Reynard keeps four locks for itself: -1 header (appending, memo
+allocation), -2 transaction owner, -3 open mode (shared or exclusive), -4
+index files. Linux builds use open-file-description locks. Elsewhere classic
+POSIX locks are used, and those have a catch: a process loses its locks on a
+file when it closes any other descriptor of the same file, so do not open one
+table twice in one program there when other programs write to it.
 
 ## 5a. SDF / DELIMITED text export (§8.8)
 
@@ -90,47 +115,59 @@ Files are written in the DBF code page. Default extension: `.txt`.
 APPEND FROM parses the same layouts back; default extension lookup tries
 the name as given, then `.txt` (text) / `.dbf` (tables).
 
-## 4. CDX compound index (§8.4, implemented M6)
+## 4. CDX and IDX indexes (§8.4)
 
-500-byte little-endian blocks; block 0..n-1 are the tag directory, then one
-B+tree per tag. See src/data/cdx_internal.h for the authoritative layout.
+FoxPro's own layout, checked against files made by Visual FoxPro
+(`testdata/reference`, ctest `foxpro_files`) and by an independent reader in
+the test harness. Integers are little-endian unless marked BE.
 
-- Directory block: `u32` sig `RCDX` @0, `u16` version (1) @4, `u16` entry
-  count @6, `u32` next dir block @8 (0 = last), `u32` first free page @12.
-  Tag headers are 236 bytes from offset 24: name[11] @0, key expression[128]
-  @12, FOR expression[64] @140, flags `u16` @204 (bit0 descending, bit1
-  unique), root page `u32` @206, page count `u32` @210, key count `u64` @222.
-- Node block: `u16` type @0 (1 root / 2 internal / 3 leaf), `u16` key count
-  @2, `u32` left sibling @4, `u32` right sibling @8, `u32` leftmost child @12
-  (internal nodes), entries from offset 16. Leaf entry: `u16` klen, key
-  bytes, `u32` recno. Internal entry: `u16` klen, separator key (first key of
-  the child), `u32` 0, `u32` child page. A single-leaf tree keeps LEAF type
-  at the root page.
-- Keys are the canonical sortable encoding (rx_key_encode): type byte then
-  payload; character keys are uppercased with trailing spaces stripped
-  (MACHINE collation); numerics are sign-flipped IEEE doubles; dates are
-  `YYYYMMDD` digits (empty = spaces, sorts first); logicals T/F. Equal keys
-  batch by ascending recno; UNIQUE tags drop exact duplicate keys.
-- Structural CDX (same stem as the DBF, `.cdx`) opens automatically with USE
-  and its first tag is the controlling order; structural writes happen only
-  under exclusive open (FoxPro rule). Non-structural CDX and IDX open via
-  USE ... INDEX / SET INDEX TO.
-- IDX standalone: block 0 is a "RIDX" header (sig @0, version @4, key
-  expression[128] @8, FOR[64] @136, flags @200, root page @204, key count
-  `u64` @208, page count @216); tree blocks from page 1, same node format.
-- NTX/NDX: read-only import of uncompressed dBase III indexes (1024-byte
-  pages); compressed variants produce the R_ERR_CDX_VARIANT (303)
-  diagnostic; users convert with INDEX ON ... TO new.
-- Reynard-written CDX/IDX must open in FoxPro 2.6a and VFP 9; byte-compat
-  against reference fixtures is a CI gate at M6+ (no reference fixtures are
-  checked into this tree yet — see DEVIATIONS #37). Our own files are
-  verified byte-reproducible and by an independent validator (harness `cdx`
-  mode: ctest cdx_engine).
+**Header, 1024 bytes:** root node offset @0 (4), free list @4 (4), key length
+@12 (2), options @14 (1: 0x01 unique, 0x08 FOR, 0x20 compact, 0x40 compound,
+0x80 directory), descending flag @502 (2), FOR and key expression offsets and
+lengths @504-511, key expression then FOR expression as NUL-terminated text
+from @512.
+
+**Nodes, 512 bytes:** attributes @0 (2: 1 root, 2 leaf), key count @2 (2),
+left sibling @4 (4), right sibling @8 (4), -1 for none.
+
+- Interior node: from @12, per key: key bytes, record number (4, BE), child
+  node offset (4, BE).
+- Leaf node: free bytes @12 (2), record number mask @14 (4), duplicate and
+  trail masks @18 and @19, bits used for each @20-22, bytes per entry @23.
+  Entries from @24 pack record number, count of leading bytes shared with the
+  previous key and count of trailing pad bytes left out; the rest of each key
+  fills the node from its end backwards.
+
+**Compound files (.cdx)** are a compact index of 10-byte tag names whose
+"record numbers" are the file offsets of the tag headers. Standalone `.idx`
+files are written compact; the older uncompressed `.idx` is read, and becomes
+compact when it changes.
+
+**Keys** compare as bytes: characters in the table's code page, blank-padded
+and case-sensitive (MACHINE order); numbers, dates and datetimes as big-endian
+IEEE doubles with the sign bit flipped (all bits for negative numbers);
+integer fields as big-endian with the sign bit flipped.
+
+**Reynard's mark.** FoxPro does not use header bytes 400-407. Reynard keeps
+`RX`, a flag and a change counter there. The flag is set before a table
+changes and cleared when the index is up to date again. An index found with
+the flag and no live writer is rebuilt. FoxPro ignores the mark, so after a
+crash open the table in Reynard, or REINDEX, before using it in FoxPro.
+
+The structural index (same stem as the DBF) opens with USE and its first tag
+becomes the controlling order. When a `.cdx` cannot be read, the table opens
+with NOUPDATE only, so that the index is never left behind.
+
+NTX/NDX: read-only import of uncompressed indexes; other variants give error
+303. The `RCDX`/`IDDX` files of Reynard 1.0.0 were not FoxPro indexes. They
+are read, and written back in FoxPro's layout on the next change.
 
 ## 5. Other formats
 
-- `.RXP` compiled program cache (spec §7.4): magic `RXP1`, version,
-  source hash, flags, bytecode blob, string table (M5).
+- `.RXP` compiled program cache (spec §7.4): magic `RXP1`, version (u32, now
+  2), sha256 of the source, statement count (u64), then the parsed statements.
+  A file of another version, for another source, or damaged is ignored and
+  written again.
 - `.SCR` screen / `.RSO` compiled screen, `.RLB` label, `.RPJ` project /
   `.RPP` packed application (zip container with manifest.json) — text
   formats specified here at their milestones (M7-M9).

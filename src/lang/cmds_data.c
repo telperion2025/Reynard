@@ -24,20 +24,20 @@ static int resolve_table(rx_ctx* ctx, const char* name, char* out, size_t outsz)
     char cand[600];
     /* 1: as given (relative to cwd) */
     snprintf(cand, sizeof(cand), "%s", name);
-    if (access(cand, F_OK) == 0) {
+    if (rx_file_find(cand)) {
         snprintf(out, outsz, "%s", cand);
         return R_OK;
     }
     /* 2: with .dbf appended */
     snprintf(cand, sizeof(cand), "%s.dbf", name);
-    if (access(cand, F_OK) == 0) {
+    if (rx_file_find(cand)) {
         snprintf(out, outsz, "%s", cand);
         return R_OK;
     }
     /* 3: default dir */
     if (ctx->set.defdir[0]) {
         snprintf(cand, sizeof(cand), "%s/%s.dbf", ctx->set.defdir, name);
-        if (access(cand, F_OK) == 0) {
+        if (rx_file_find(cand)) {
             snprintf(out, outsz, "%s", cand);
             return R_OK;
         }
@@ -49,7 +49,7 @@ static int resolve_table(rx_ctx* ctx, const char* name, char* out, size_t outsz)
         char* save = NULL;
         for (char* dir = strtok_r(pathcopy, ",;", &save); dir; dir = strtok_r(NULL, ",;", &save)) {
             snprintf(cand, sizeof(cand), "%s/%s.dbf", dir, name);
-            if (access(cand, F_OK) == 0) {
+            if (rx_file_find(cand)) {
                 snprintf(out, outsz, "%s", cand);
                 return R_OK;
             }
@@ -59,10 +59,12 @@ static int resolve_table(rx_ctx* ctx, const char* name, char* out, size_t outsz)
 }
 
 int rx_cmd_use(rx_ctx* ctx, rx_stmt* s) {
-    int area = 0; /* 0 = current */
+    int area = 0;
+    int has_in = 0;
     const char* alias = NULL;
     for (size_t i = 0; i < s->nclause; i++) {
         if (strcmp(s->clauses[i].key, "IN") == 0) {
+            has_in = 1;
             if (s->clauses[i].e) {
                 rval v;
                 rx_rval_undef(&v);
@@ -81,7 +83,7 @@ int rx_cmd_use(rx_ctx* ctx, rx_stmt* s) {
                             if (rx_wa_used(k)) {
                                 const char* ka;
                                 rx_wa_alias(k, &ka);
-                                if (strlen(ka) == n && memcmp(ka, a, n) == 0) {
+                                if (strlen(ka) == n && rx_strncasecmp(ka, a, n) == 0) {
                                     area = k;
                                     break;
                                 }
@@ -158,8 +160,11 @@ int rx_cmd_use(rx_ctx* ctx, rx_stmt* s) {
     if (rc != R_OK) {
         return rx_raise(ctx, R_ERR_IO_NOTFOUND, s->line, s->col, "File %s not found", nmc);
     }
+    if (!has_in) {
+        area = rx_wa_current(); /* replaces the table open there */
+    }
     if (area == 0 || area == -2) {
-        /* pick lowest free area unless current is free */
+        /* IN 0: the lowest free area; the current one if it is free */
         if (!rx_wa_used(0)) {
             area = rx_wa_current();
         } else {
@@ -181,7 +186,21 @@ int rx_cmd_use(rx_ctx* ctx, rx_stmt* s) {
             mode = RD_READONLY;
         }
     }
+    int current = rx_wa_current();
     int rc2 = rx_wa_open(area, path, mode, alias);
+    if (rc2 == R_ERR_FILE_IN_USE) {
+        return rx_raise(ctx, rc2, s->line, s->col, "File is in use by another user");
+    }
+    if (rc2 == R_ERR_CDX_VARIANT) {
+        return rx_raise(ctx, rc2, s->line, s->col,
+                        "The table's .CDX index cannot be read; USE it with NOUPDATE, or remove "
+                        "the index file");
+    }
+    if (rc2 == R_ERR_DBF_TRUNCATED) {
+        return rx_raise(ctx, rc2, s->line, s->col,
+                        "The table is damaged: records are missing from the file; USE it with "
+                        "NOUPDATE to read what is there");
+    }
     if (rc2 != R_OK) {
         return rc2;
     }
@@ -205,6 +224,10 @@ int rx_cmd_use(rx_ctx* ctx, rx_stmt* s) {
             if (rc3 != R_OK) {
                 return rx_raise(ctx, rc3, s->line, s->col, "Cannot open index %s", ipath);
             }
+        }
+        rc2 = rx_index_opened(ctx, dbf);
+        if (rc2 != R_OK) {
+            return rx_raise(ctx, rc2, s->line, s->col, "Cannot rebuild an out-of-date index");
         }
         int has_order = 0;
         const char* ofpath = NULL;
@@ -277,6 +300,9 @@ int rx_cmd_use(rx_ctx* ctx, rx_stmt* s) {
         } else if (!has_order) {
             rx_index_default_order(dbf); /* structural CDX tag, when present */
         }
+    }
+    if (has_in) {
+        rx_wa_select(current); /* IN opens a table elsewhere, SELECT goes there */
     }
     return R_OK;
 }
@@ -371,7 +397,7 @@ int rx_cmd_select(rx_ctx* ctx, rx_stmt* s) {
             if (rx_wa_used(i)) {
                 const char* ka;
                 rx_wa_alias(i, &ka);
-                if (strlen(ka) == n && memcmp(ka, a, n) == 0) {
+                if (strlen(ka) == n && rx_strncasecmp(ka, a, n) == 0) {
                     rx_rval_free(&v);
                     rx_wa_select(i);
                     return R_OK;
@@ -1386,10 +1412,13 @@ static int default_scope_m2(rx_stmt* s, int dflt) {
 /* ---- DELETE / RECALL ---- */
 
 static int cb_delete(rx_ctx* ctx, rx_dbf* dbf, uint32_t recno, void* ud) {
-    (void)ctx;
-    (void)recno;
     int recall = *(int*)ud;
-    return rx_dbf_set_deleted(dbf, recall ? 0 : 1);
+    int rc = rx_dbf_is_readonly(dbf) ? R_ERR_IO_PERM : rx_autolock(dbf, recno);
+    if (rc == R_OK) {
+        rc = rx_dbf_set_deleted(dbf, recall ? 0 : 1);
+    }
+    /* a tag's FOR clause may test DELETED() */
+    return rc == R_OK ? rx_index_maintain_rec(ctx, dbf, recno) : rc;
 }
 
 int rx_cmd_delete(rx_ctx* ctx, rx_stmt* s, int recall) {
@@ -1423,11 +1452,10 @@ int rx_cmd_pack(rx_ctx* ctx, rx_stmt* s) {
     }
     /* M6: PACK renumbers records — rebuild every tag */
     rc = rx_index_rebuild_all(ctx, dbf);
-    if (rc != R_OK) {
-        return data_raise(ctx, s, rc, "PACK");
+    if (rc == R_OK) {
+        rc = rx_index_flush(dbf);
     }
-    rx_index_flush(dbf);
-    return R_OK;
+    return rc == R_OK ? R_OK : data_raise(ctx, s, rc, "PACK");
 }
 
 int rx_cmd_zap(rx_ctx* ctx, rx_stmt* s) {
@@ -1460,7 +1488,6 @@ typedef struct {
     rx_ctx* ctx;
     rx_stmt* s;
     rx_dbf* main_dbf;
-    int exclusive;
     int nrec_done;
     int alias_area; /**< nonzero when an alias->field target was written (M6) */
 } repl_ud;
@@ -1480,15 +1507,12 @@ static int find_area_by_alias(const char* alias) {
 
 static int cb_replace(rx_ctx* ctx, rx_dbf* dbf, uint32_t recno, void* ud) {
     repl_ud* u = ud;
-    int rc;
-    if (!u->exclusive) {
-        if (rx_dbf_is_readonly(dbf)) {
-            return R_ERR_IO_PERM; /* NOUPDATE: "File is read only" */
-        }
-        rc = rx_rlock(dbf, recno); /* spec \u00a78.5: RLOCK before REPLACE */
-        if (rc != R_OK) {
-            return rc;
-        }
+    if (rx_dbf_is_readonly(dbf)) {
+        return R_ERR_IO_PERM; /* NOUPDATE: "File is read only" */
+    }
+    int rc = rx_autolock(dbf, recno); /* spec \u00a78.5: RLOCK before REPLACE */
+    if (rc != R_OK) {
+        return rc;
     }
     for (size_t i = 0; i < u->s->nclause; i++) {
         rx_clause* c = &u->s->clauses[i];
@@ -1513,6 +1537,12 @@ static int cb_replace(rx_ctx* ctx, rx_dbf* dbf, uint32_t recno, void* ud) {
             /* alias->field writes at the alias work area's CURRENT record */
             memmove(fname, arrow + 2, strlen(arrow + 2) + 1);
             u->alias_area = area;
+            uint32_t tr = 0;
+            rx_dbf_recno(target, &tr);
+            rc = rx_autolock(target, tr);
+            if (rc != R_OK) {
+                return rc;
+            }
         }
         size_t fidx;
         if (rx_dbf_field_index(target, fname, &fidx) != R_OK) {
@@ -1548,15 +1578,12 @@ static int cb_replace(rx_ctx* ctx, rx_dbf* dbf, uint32_t recno, void* ud) {
     }
     if (u->alias_area) {
         /* index maintenance for the alias target at its current record */
-        int saved = rx_wa_current();
-        rx_wa_select(u->alias_area);
         rx_dbf* tdbf;
         if (rx_wa_dbf(u->alias_area, &tdbf) == R_OK) {
             uint32_t tr;
             rx_dbf_recno(tdbf, &tr);
             rc = rx_index_maintain_rec(ctx, tdbf, tr);
         }
-        rx_wa_select(saved);
         if (rc != R_OK) {
             return rc;
         }
@@ -1571,8 +1598,7 @@ int rx_cmd_replace(rx_ctx* ctx, rx_stmt* s) {
     if (rc != R_OK) {
         return rc;
     }
-    int exclusive = rx_dbf_is_exclusive(dbf);
-    repl_ud ud = {ctx, s, dbf, exclusive, 0, 0};
+    repl_ud ud = {ctx, s, dbf, 0, 0};
     rc = iterate(ctx, s, dbf, default_scope_m2(s, 3), cb_replace, &ud, NULL, 1);
     if (rc != R_OK) {
         return data_raise(ctx, s, rc, "REPLACE");
@@ -1836,26 +1862,26 @@ static int resolve_read_path(rx_ctx* ctx, const char* name, const char* ext, cha
                              size_t outsz) {
     char cand[600];
     snprintf(cand, sizeof(cand), "%s", name);
-    if (access(cand, F_OK) == 0) {
+    if (rx_file_find(cand)) {
         snprintf(out, outsz, "%s", cand);
         return R_OK;
     }
     if (ext) {
         snprintf(cand, sizeof(cand), "%s.%s", name, ext);
-        if (access(cand, F_OK) == 0) {
+        if (rx_file_find(cand)) {
             snprintf(out, outsz, "%s", cand);
             return R_OK;
         }
     }
     if (ctx->set.defdir[0]) {
         snprintf(cand, sizeof(cand), "%s/%s", ctx->set.defdir, name);
-        if (access(cand, F_OK) == 0) {
+        if (rx_file_find(cand)) {
             snprintf(out, outsz, "%s", cand);
             return R_OK;
         }
         if (ext) {
             snprintf(cand, sizeof(cand), "%s/%s.%s", ctx->set.defdir, name, ext);
-            if (access(cand, F_OK) == 0) {
+            if (rx_file_find(cand)) {
                 snprintf(out, outsz, "%s", cand);
                 return R_OK;
             }
@@ -1867,13 +1893,13 @@ static int resolve_read_path(rx_ctx* ctx, const char* name, const char* ext, cha
         char* save = NULL;
         for (char* dir = strtok_r(pathcopy, ",;", &save); dir; dir = strtok_r(NULL, ",;", &save)) {
             snprintf(cand, sizeof(cand), "%s/%s", dir, name);
-            if (access(cand, F_OK) == 0) {
+            if (rx_file_find(cand)) {
                 snprintf(out, outsz, "%s", cand);
                 return R_OK;
             }
             if (ext) {
                 snprintf(cand, sizeof(cand), "%s/%s.%s", dir, name, ext);
-                if (access(cand, F_OK) == 0) {
+                if (rx_file_find(cand)) {
                     snprintf(out, outsz, "%s", cand);
                     return R_OK;
                 }
@@ -1900,14 +1926,6 @@ static int append_from_text(rx_ctx* ctx, rx_stmt* s, rx_dbf* dbf, const char* pa
     if (k < 0) {
         sb_free(&sb);
         return rx_raise(ctx, R_ERR_IO_READ, s->line, s->col, "Cannot read %s", path);
-    }
-    int exclusive = rx_dbf_is_exclusive(dbf);
-    if (!exclusive) {
-        int rc = rx_flock(dbf);
-        if (rc != R_OK) {
-            sb_free(&sb);
-            return data_raise(ctx, s, rc, "APPEND FROM");
-        }
     }
     size_t nf;
     rx_dbf_field_count(dbf, &nf);
@@ -1951,8 +1969,7 @@ static int append_from_text(rx_ctx* ctx, rx_stmt* s, rx_dbf* dbf, const char* pa
             sb_free(&sb);
             return data_raise(ctx, s, rc, "APPEND FROM");
         }
-        memset(rec, ' ', rsz);
-        rec[0] = 0x20;
+        memcpy(rec, rx_dbf_recbuf(dbf), rsz); /* the blank record just added */
         if (is_sdf) {
             rx_sdf_parse_line(dbf, flds, nf, data + pos, len, rec);
         } else {
@@ -1977,9 +1994,6 @@ static int append_from_text(rx_ctx* ctx, rx_stmt* s, rx_dbf* dbf, const char* pa
     free(rec);
     free(flds);
     sb_free(&sb);
-    if (!exclusive) {
-        rx_funlock(dbf);
-    }
     if (ctx->set.talk) {
         rx_outf(ctx, "%d record%s added.\n", n, n == 1 ? "" : "s");
     }
@@ -1991,14 +2005,6 @@ static int append_from_dbf(rx_ctx* ctx, rx_stmt* s, rx_dbf* dbf, const char* pat
     int rc = rx_dbf_open(path, RD_READONLY, &src);
     if (rc != R_OK) {
         return data_raise(ctx, s, rc, path);
-    }
-    int exclusive = rx_dbf_is_exclusive(dbf);
-    if (!exclusive) {
-        rc = rx_flock(dbf);
-        if (rc != R_OK) {
-            rx_dbf_close(src);
-            return data_raise(ctx, s, rc, "APPEND FROM");
-        }
     }
     size_t nfdst, nfsrc;
     rx_dbf_field_count(dbf, &nfdst);
@@ -2052,9 +2058,6 @@ static int append_from_dbf(rx_ctx* ctx, rx_stmt* s, rx_dbf* dbf, const char* pat
         }
         n++;
     }
-    if (!exclusive) {
-        rx_funlock(dbf);
-    }
     rx_dbf_close(src);
     if (rc != R_OK) {
         return data_raise(ctx, s, rc, "APPEND FROM");
@@ -2087,18 +2090,8 @@ int rx_cmd_append(rx_ctx* ctx, rx_stmt* s) {
         return brc;
     }
     if (rx_strcasecmp(s->strs[0], "BLANK") == 0) {
-        int exclusive = rx_dbf_is_exclusive(dbf);
-        if (!exclusive) {
-            rc = rx_flock(dbf);
-            if (rc != R_OK) {
-                return data_raise(ctx, s, rc, "APPEND BLANK");
-            }
-        }
         uint32_t recno;
         rc = rx_dbf_append(dbf, &recno);
-        if (!exclusive) {
-            rx_funlock(dbf);
-        }
         if (rc != R_OK) {
             return data_raise(ctx, s, rc, "APPEND BLANK");
         }
@@ -2191,9 +2184,8 @@ static int cb_copy(rx_ctx* ctx, rx_dbf* dbf, uint32_t recno, void* ud) {
     (void)recno;
     copy_ud* u = ud;
     if (u->fd >= 0) {
-        uint16_t rsz = 0;
-        rx_dbf_recsize(dbf, &rsz);
-        char* line = malloc((size_t)rsz + 16);
+        size_t lsz = rx_text_line_max(dbf, u->flds, u->nf);
+        char* line = malloc(lsz);
         if (!line) {
             RX_FATAL("out of memory");
         }
@@ -2201,10 +2193,9 @@ static int cb_copy(rx_ctx* ctx, rx_dbf* dbf, uint32_t recno, void* ud) {
         int rc;
         const uint8_t* raw = rx_dbf_recbuf(dbf);
         if (u->is_sdf) {
-            rc = rx_sdf_write_line(dbf, u->flds, u->nf, raw, line, (size_t)rsz + 16, &ln);
+            rc = rx_sdf_write_line(dbf, u->flds, u->nf, raw, line, lsz, &ln);
         } else {
-            rc = rx_delim_write_line(dbf, u->flds, u->nf, raw, u->delim, u->quote, line,
-                                     (size_t)rsz + 16, &ln);
+            rc = rx_delim_write_line(dbf, u->flds, u->nf, raw, u->delim, u->quote, line, lsz, &ln);
         }
         if (rc == R_OK) {
             ssize_t w = write(u->fd, line, ln);

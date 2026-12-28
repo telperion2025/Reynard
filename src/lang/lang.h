@@ -9,7 +9,9 @@
 #ifndef REYNARD_LANG_H
 #define REYNARD_LANG_H
 
+#ifndef _POSIX_C_SOURCE /* newer systems set a later one for _GNU_SOURCE */
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <stdarg.h>
 #include <stddef.h>
@@ -357,6 +359,8 @@ typedef struct rx_frame {
     rx_memvar* vars;
     size_t nvars, capvars;
     struct rx_frame* up;
+    rval* args; /**< arguments a PARAMETERS statement is still to name */
+    size_t nargs;
 } rx_frame;
 
 /* loop/return control */
@@ -442,10 +446,15 @@ typedef struct rx_menu_def {
     int shown;
 } rx_menu_def;
 
+/* rx_ctx.line_open: what still ends the line at the end of a run */
+#define RX_LINE_OPEN 1 /* ? began the line: a line end is written */
+#define RX_LINE_PART 2 /* only ??: the output stops without a line end */
+
 struct rx_ctx {
     FILE* out; /**< batch stdout (or -o file); NULL in interactive */
     int (*out_fn)(void* ud, const char* s, size_t n); /**< interactive output hook (M3) */
     void* out_ud;
+    int line_open; /**< 0, or RX_LINE_*: ? or ?? wrote a line that has no end yet */
     void (*msg_line)(void* ud, const char* s); /**< interactive message-line hook (M3) */
     void* msg_ud;
     int test_mode; /**< -t: DATE()/TIME()/RAND() frozen to seed */
@@ -482,6 +491,7 @@ struct rx_ctx {
     size_t nprocs, capprocs;
     char on_error[128]; /**< ON ERROR handler proc name ("" = none) */
     int in_on_error;    /**< handler currently running */
+    int in_write;       /**< a data command is evaluating expressions */
     int retry;          /**< RETRY seen in handler: re-run the erroring stmt */
     int loop_ctl;       /**< RX_CTL_* set by LOOP/EXIT */
     int returning;      /**< RETURN seen: unwind current body */
@@ -523,6 +533,7 @@ struct rx_ctx {
     char on_key_name[24][16];
     char on_key_cmd[24][256];
     size_t non_key;
+    size_t history_max; /**< Command window history size (HISTORY in reynard.cfg) */
     /* M9 9.7: help browser session (work area holding the help DBF) */
     int help_area; /**< -1 when closed */
 };
@@ -582,7 +593,13 @@ void rx_format_error(const r_err* err, const char* srcline, char* out, size_t ou
 
 /* ============================ output ============================ */
 
+/** Write text; a line that ? or ?? left open is ended first. */
 int rx_out(rx_ctx* ctx, const char* s, size_t n);
+/** End the line that ? or ?? left open, if there is one. */
+int rx_out_endline(rx_ctx* ctx);
+/** The run ends, or the user types now: like rx_out_endline, but what only ??
+    wrote stays without a line end. */
+int rx_out_finish(rx_ctx* ctx);
 int rx_outs(rx_ctx* ctx, const char* s);
 int rx_outf(rx_ctx* ctx, const char* fmt, ...);
 
@@ -649,6 +666,11 @@ int rx_index_order_active(const rx_dbf* dbf);
 int rx_index_rebuild_tag(rx_ctx* ctx, rx_dbf* dbf, int fi, int ti);
 /** Rebuild every tag of every attached file. */
 int rx_index_rebuild_all(rx_ctx* ctx, rx_dbf* dbf);
+/** Settle key types after index files were opened; rebuild stale ones. */
+int rx_index_opened(rx_ctx* ctx, rx_dbf* dbf);
+/** End of a command: flush indexes changed on shared tables, release
+ *  automatic locks, rebuild indexes a rollback or recovery left behind. */
+int rx_command_finish(rx_ctx* ctx);
 /** Record callback for rx_iterate (scope iteration honoring DELETED/FILTER/FOR/WHILE). */
 typedef int (*rx_rec_cb)(rx_ctx* ctx, rx_dbf* dbf, uint32_t recno, void* ud);
 /** Iterate the statement's scope over dbf, calling cb per record. */
@@ -684,6 +706,9 @@ int rx_compile_source(const char* src, const char* name, rx_stmt** out, size_t* 
 void rx_register_procs(rx_ctx* ctx, rx_stmt* stmts, size_t n);
 /** Look up a packed source by stem inside the running .rpp (NULL if none). */
 const char* rx_packed_source(rx_ctx* ctx, const char* stem);
+/** Bind key to a command, as ON KEY LABEL does; an empty command removes the
+ *  binding. R_ERR_RANGE when the table is full or the text too long. */
+int rx_on_key_set(rx_ctx* ctx, const char* key, const char* cmd);
 /** ON KEY LABEL command for key (uppercased match), or NULL. */
 const char* rx_on_key_cmd(rx_ctx* ctx, const char* key);
 /** Help DBF session (spec 9.7): open a help table in a private work area. */
@@ -732,9 +757,16 @@ int resolve_index_m6(rx_ctx* ctx, const char* name, char* out, size_t outsz);
 /* ---- M5: memvar scopes, arrays, procedures, files ---- */
 /** Find a memvar walking the frame chain, then the global table. */
 rx_memvar* rx_memvar_lookup(rx_ctx* ctx, const char* name);
-/** Define an array memvar (DIMENSION a[d1] / a[d1,d2]); elements undefined. */
+/** The most elements a program can give an array (as in FoxPro 2.x). */
+#define RX_ARRAY_MAX 65000
+/** Define an array memvar (DIMENSION a[d1] / a[d1,d2]). An array that is there keeps
+    its elements, in order; new ones are .F. */
 int rx_array_def(rx_ctx* ctx, const char* name, size_t d1, size_t d2);
-/** Array element access; 1-based indexes per FoxPro AELEMENT. */
+/** A subscript from a program as an index; too small or too large ones become
+    an index that no array has. */
+size_t rx_array_index(double d);
+/** Array element access; 1-based indexes per FoxPro AELEMENT. With j == 0 the
+    elements of a table count on from row to row. */
 int rx_array_get(rx_ctx* ctx, const char* name, size_t i, size_t j, rval* out);
 int rx_array_set(rx_ctx* ctx, const char* name, size_t i, size_t j, const rval* v);
 /** Array dims of a memvar; 0,0 when not an array. */
@@ -744,8 +776,16 @@ int rx_call_proc(rx_ctx* ctx, const char* name, size_t argc, const rval* argv, r
                  r_err* err);
 /** Run a .prg file with the .RXP compiled cache (magic RXP1, sha256). */
 int rx_run_file(rx_ctx* ctx, const char* path);
-/** Macro-expand &var in src (depth <= 16); returns owned string. */
-char* rx_macro_expand(rx_ctx* ctx, const char* src, r_err* err);
+/** "a = b" for strings under SET EXACT. */
+int rx_str_eq(const char* a, size_t na, const char* b, size_t nb, int exact);
+/** MOD() and %: the result has the sign of the divisor. b must not be 0. */
+double rx_mod(double a, double b);
+/** Macro-expand &var in the source of a statement of this kind (st_kind; for
+ *  a block only its own condition lines, ST_EMPTY = everything), depth <= 16;
+ *  returns owned string, NULL on error. */
+char* rx_macro_expand(rx_ctx* ctx, const char* src, int kind, r_err* err);
+/** True when rx_macro_expand would have something to replace. */
+int rx_macro_present(const char* src, int kind);
 
 /* ---- M4: navigation with relation follow + relations ---- */
 /** GO TO recno in the current work area, then reposition related parents. */

@@ -7,6 +7,7 @@
 /* POSIX system headers come before project headers here: <unistd.h>
    defines R_OK for access(2), and reynard/status.h must own R_OK (=0). */
 #include <ctype.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,17 @@
 #include <unistd.h>
 
 #include "util/util.h"
+
+int rx_file_readable(const char* path) {
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    int ok = fstat(fd, &st) == 0 && !S_ISDIR(st.st_mode);
+    close(fd);
+    return ok;
+}
 
 int rstr_dup(r_str* dst, const char* utf8, size_t n) {
     char* copy = malloc(n + 1);
@@ -65,10 +77,59 @@ int rx_strcasecmp(const char* a, const char* b) {
     return tolower((unsigned char)*a) - tolower((unsigned char)*b);
 }
 
+int rx_strncasecmp(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        int ca = tolower((unsigned char)a[i]);
+        int cb = tolower((unsigned char)b[i]);
+        if (ca != cb || ca == 0) {
+            return ca - cb;
+        }
+    }
+    return 0;
+}
+
 void rx_strtoupper(char* s) {
     for (; *s; s++) {
         *s = (char)toupper((unsigned char)*s);
     }
+}
+
+int rx_file_find(char* path) {
+    if (access(path, F_OK) == 0) {
+        return 1;
+    }
+    char* base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!*base) {
+        return 0;
+    }
+    char keep = *base;
+    *base = '\0';
+    DIR* d = opendir(*path ? path : ".");
+    *base = keep;
+    if (!d) {
+        return 0;
+    }
+    char asked[256], best[256] = "";
+    size_t n = strlen(base);
+    if (n >= sizeof(asked)) {
+        closedir(d);
+        return 0;
+    }
+    memcpy(asked, base, n + 1);
+    for (struct dirent* e; (e = readdir(d)) != NULL;) {
+        if (rx_strcasecmp(e->d_name, asked) != 0 || (best[0] && strcmp(e->d_name, best) > 0)) {
+            continue;
+        }
+        struct stat st;
+        memcpy(base, e->d_name, n); /* the same length */
+        if (stat(path, &st) == 0 && !S_ISDIR(st.st_mode)) {
+            memcpy(best, base, n + 1);
+        }
+    }
+    closedir(d);
+    memcpy(base, best[0] ? best : asked, n);
+    return best[0] != '\0';
 }
 
 char* rx_strdup(const char* s) {
@@ -81,6 +142,19 @@ char* rx_strdup(const char* s) {
         RX_FATAL("out of memory");
     }
     memcpy(copy, s, n + 1);
+    return copy;
+}
+
+char* rx_memdup0(const char* s, size_t n) {
+    if (!s) {
+        return NULL;
+    }
+    char* copy = malloc(n + 1);
+    if (!copy) {
+        RX_FATAL("out of memory");
+    }
+    memcpy(copy, s, n);
+    copy[n] = '\0';
     return copy;
 }
 

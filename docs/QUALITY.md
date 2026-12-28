@@ -14,12 +14,12 @@
 
 ## Verification (current status at M10 / v1.0.0)
 
-- `ctest --test-dir build` (and `build-asan`, ASan+UBSan+Lsan on Linux):
-  12/12 green — harness selftest, 97 conformance `.prg`/`.expected` cases,
-  10 DBF round-trip cases, 5 RXP cache cases, lockrace, 24 golden-screen
-  scenarios, browse-perf (100k events, <16 ms gate), all 5 spec §11.3
-  perf gates, 2 report-emitter hash cases, 2 screen round-trips, 27 CDX
-  engine checks, project-manager checks.
+- `ctest --test-dir build` (and the ASan+UBSan+LSan build on Linux): 14 tests:
+  harness selftest, 106 conformance cases (each run from source and again from
+  its compiled `.rxp`), DBF round trips, RXP cache, lockrace, shared tables
+  with killed programs, files made by Visual FoxPro, golden screens, browse
+  and spec §11.3 perf gates, report emitters, screen round trips, CDX engine,
+  project manager.
 - Both build systems (`CMakeLists.txt`, `Makefile.simple`) build with zero
   warnings under `-Wall -Wextra -Wpedantic` in Debug (CI, `-DRX_WERROR=on`)
   and Release; ASan/UBSan clean per commit on ubuntu + macOS, gcc + clang.
@@ -32,7 +32,8 @@
   macos-latest jobs got one job evicted from the runner queue (observed as
   `cancelled`); coverage is unchanged (macOS gcc AND clang).
 - Sanitizers: ASan+UBSan per commit (ci.yml build-test + build-test-macos, both OS x both CC);
-  valgrind memcheck weekly (`.github/workflows/valgrind.yml`);
+  valgrind memcheck weekly, including the reynard processes the harness
+  starts (`.github/workflows/valgrind.yml`);
   MSan monthly (`.github/workflows/msan.yml`); daily soak loop
   (`.github/workflows/soak.yml`, 6 h Actions cap, DEVIATIONS 63).
 - Static analysis: cppcheck (`--enable=warning,performance,portability`,
@@ -42,15 +43,16 @@
   in `src/lang/cmds_form.c` under `-O2` without `-Werror` was fixed at M10;
   remaining cppcheck notes are style-level (long functions in the VM) and
   tracked as follow-ups.
-- Fuzzing: libFuzzer harness `tests/fuzz/fuzz_dbf.c` behind
-  `-DENABLE_FUZZ=on` (Clang), seed corpus `testdata/gen/fuzz-seeds/`
-  (4 seeds incl. bad-magic/truncated/zero-fields); the CI `fuzz` job runs
-  200k iterations under ASan+UBSan and fails on any crash
-  (spec §12: every found crash becomes a unit test before the fix).
+- Fuzzing: seven libFuzzer targets in `tests/fuzz` behind `-DENABLE_FUZZ=on`
+  (Clang): tables, memos, indexes, journals, compiled programs, packaged
+  applications, program text. `tests/fuzz/make_seeds.sh` writes the starting
+  corpus with the build under test, so it always has the current formats. The
+  CI `fuzz` job runs each for up to three minutes under ASan+UBSan and fails
+  on any crash, leak or hang.
 - Formatting/licensing: `.clang-format` (pinned clang-format 23.1.5) +
   `.editorconfig` enforced by the CI `format` job
-  (`scripts/check_editorconfig.py`); `reuse lint` clean (414/414 files,
-  BSD-2-Clause, LICENSES/BSD-2-Clause.txt).
+  (`scripts/check_editorconfig.py`); `reuse lint` clean
+  (BSD-2-Clause; the FoxPro reference files are MIT).
 - Docs: Doxygen via `make docs` / `cmake --build build --target docs`
   (Doxyfile); CI `docs` job runs `scripts/check_doxygen_public.py`
   (100% of include/reynard/*.h declarations documented), builds HTML and

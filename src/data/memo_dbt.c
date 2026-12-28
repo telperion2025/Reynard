@@ -4,9 +4,11 @@
  * @file memo_dbt.c
  * @brief dBase DBT memo files (spec \u00a78.3): 512-byte blocks; block 0 is the
  *        header with a little-endian next-free block number at offset 0.
- *        Reader: payload runs from blk*512 to the first 0x1A terminator.
- *        Writer: append-per-write for compatibility (new block number from
- *        the end of file, 512-aligned, data + 0x1A, zero padding).
+ *        dBase III memos run to the first 0x1A terminator. dBase IV memos
+ *        (table version 0x8B) start with FF FF 08 00 and a little-endian
+ *        length that includes those 8 bytes, and the file header holds the
+ *        block size. The writer always appends; old blocks are abandoned.
+ *        The caller holds the header lock (rx_hdr_lock).
  */
 /* POSIX system headers come before project headers here: <unistd.h>
    defines R_OK for access(2), and reynard/status.h must own R_OK (=0). */
@@ -22,13 +24,41 @@
 
 #define DBT_BLK 512
 
+static const uint8_t dbt4_mark[4] = {0xFF, 0xFF, 0x08, 0x00};
+
+static uint32_t le32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void put_le32(uint8_t* p, uint32_t v) {
+    for (int i = 0; i < 4; i++) {
+        p[i] = (uint8_t)(v >> (8 * i));
+    }
+}
+
 int rx_memo_dbt_read(rx_dbf* dbf, uint32_t blk, r_str** out) {
-    off_t off = (off_t)blk * DBT_BLK;
+    off_t off = (off_t)blk * dbf->memo_bs;
     strbuf sb;
     sb_init(&sb);
     uint8_t chunk[DBT_BLK];
     int terminated = 0;
-    for (off_t p = off;; p += DBT_BLK) {
+    if (pread(dbf->memo_fd, chunk, 8, off) == 8 && memcmp(chunk, dbt4_mark, 4) == 0) {
+        uint32_t left = le32(chunk + 4);
+        left = left > 8 ? left - 8 : 0;
+        for (off_t p = off + 8; left > 0;) {
+            size_t want = left < DBT_BLK ? left : DBT_BLK;
+            ssize_t got = pread(dbf->memo_fd, chunk, want, p);
+            if (got <= 0) {
+                sb_free(&sb);
+                return R_ERR_DBF_MEMO;
+            }
+            sb_put(&sb, (const char*)chunk, (size_t)got);
+            left -= (uint32_t)got;
+            p += got;
+        }
+        terminated = 1;
+    }
+    for (off_t p = off; !terminated; p += DBT_BLK) {
         ssize_t got = pread(dbf->memo_fd, chunk, DBT_BLK, p);
         if (got <= 0) {
             break;
@@ -111,6 +141,7 @@ int rx_memo_dbt_write(rx_dbf* dbf, const char* data, size_t n, uint32_t old_blk,
         cn = n;
     }
     if (rc != R_OK) {
+        free(cp);
         return rc;
     }
     struct stat st;
@@ -118,38 +149,37 @@ int rx_memo_dbt_write(rx_dbf* dbf, const char* data, size_t n, uint32_t old_blk,
     if (fstat(dbf->memo_fd, &st) == 0) {
         size = st.st_size;
     }
-    if (dbf->in_txn) {
-        rc = rx_journal_memo(dbf, old_blk, NULL, 0, (long)size);
-        if (rc != R_OK) {
-            free(cp);
-            return rc;
-        }
-    }
-    /* align to the next 512-byte boundary */
-    off_t blk_off = (size + DBT_BLK - 1) / DBT_BLK * DBT_BLK;
-    uint32_t blk = (uint32_t)(blk_off / DBT_BLK);
-    size_t total = cn + 1; /* data + 0x1A */
-    size_t padded = (total + DBT_BLK - 1) / DBT_BLK * DBT_BLK;
-    uint8_t* block = calloc(1, padded ? padded : DBT_BLK);
-    if (!block) {
+    int v4 = dbf->version == 0x8B;
+    if (!v4 && memchr(cp, 0x1A, cn)) {
         free(cp);
+        return R_ERR_DBF_UNSUPPORTED; /* the terminator cannot be stored */
+    }
+    uint32_t bs = dbf->memo_bs;
+    uint32_t blk = (uint32_t)((size + bs - 1) / bs);
+    size_t total = v4 ? cn + 8 : cn + 1;
+    size_t padded = (total + bs - 1) / bs * bs;
+    uint8_t* block = calloc(1, padded);
+    if (!block) {
         RX_FATAL("out of memory");
     }
-    memcpy(block, cp, cn);
-    block[cn] = 0x1A;
+    if (v4) {
+        memcpy(block, dbt4_mark, 4);
+        put_le32(block + 4, (uint32_t)total);
+        memcpy(block + 8, cp, cn);
+    } else {
+        memcpy(block, cp, cn);
+        block[cn] = 0x1A;
+    }
     free(cp);
-    if (pwrite(dbf->memo_fd, block, padded, blk_off) != (ssize_t)padded) {
-        free(block);
-        return R_ERR_IO_WRITE;
-    }
+    rc = rx_memo_pwrite(dbf, block, padded, (int64_t)blk * bs);
     free(block);
-    uint32_t next = blk + (uint32_t)(padded / DBT_BLK);
-    uint8_t nh[4] = {(uint8_t)next, (uint8_t)(next >> 8), (uint8_t)(next >> 16),
-                     (uint8_t)(next >> 24)};
-    if (pwrite(dbf->memo_fd, nh, 4, 0) != 4) {
-        return R_ERR_IO_WRITE;
+    if (rc == R_OK) {
+        uint8_t nh[4];
+        put_le32(nh, blk + (uint32_t)(padded / bs));
+        rc = rx_memo_pwrite(dbf, nh, 4, 0);
     }
-    dbf->memo_next = next;
-    *blk_out = blk;
-    return R_OK;
+    if (rc == R_OK) {
+        *blk_out = blk;
+    }
+    return rc;
 }

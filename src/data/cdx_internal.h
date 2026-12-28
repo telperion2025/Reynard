@@ -2,19 +2,13 @@
 /* Copyright (c) 2025 The Reynard contributors */
 /**
  * @file cdx_internal.h
- * @brief Internal index-engine structures shared by cdx.c (CDX read/write),
- *        idx.c (standalone IDX write) and ntx_read.c (read-only NTX import).
- *        Not part of the frozen public API (include/reynard/dbf.h).
+ * @brief Internal index-engine structures shared by cdx.c (tags, keys,
+ *        seeking), cdx_file.c (FoxPro .cdx/.idx files) and ntx_read.c
+ *        (read-only Clipper/dBase import). Not part of the public API.
  *
- * On-disk layout (docs/formats.md §4, spec §8.4): 500-byte little-endian
- * blocks. CDX block 0..n-1 are the tag directory (sig "RCDX", version,
- * per-block entry count, next-dir pointer, then 236-byte tag headers chained
- * across dir blocks); each tag header stores name[11], key expr[128],
- * FOR expr[64], flags u16 @204, root page u32 @206, page count u32 @210,
- * key count u64 @222. Node blocks: u16 type (1 root / 2 internal / 3 leaf),
- * u16 key count, u32 left/right sibling, u32 parent/first-child, entries
- * from offset 16 (leaf: u16 klen + key + u32 recno; internal: + u32 child).
- * IDX is the same node format with a single-tag "RIDX" header block 0.
+ * A tag is held in memory as a sorted array. The on-disk format, described
+ * in docs/formats.md section 4, is read completely on attach and written
+ * completely, to a new file that replaces the old one, on flush.
  */
 #ifndef REYNARD_CDX_INTERNAL_H
 #define REYNARD_CDX_INTERNAL_H
@@ -22,75 +16,93 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "data.h"
+#include "data/data.h"
+#include "util/util.h"
 
-#define RX_CDX_BLOCK 500
-#define RX_CDX_SIG 0x58444352u /* "RCDX" */
-#define RX_IDX_SIG 0x58444449u /* "RIDX" */
-#define RX_CDX_VERSION 1u
+#define RX_CDX_MAXKEY 240  /**< longest key a compact index can hold */
+#define RX_CDX_POOL 512    /**< key + FOR expression text, with their NULs */
+#define RX_TAG_NAME_LEN 10 /**< longest tag name */
 
-#define RX_NODE_ROOT 1
-#define RX_NODE_INTERNAL 2
-#define RX_NODE_LEAF 3
-
-#define RX_TAG_HDR_SIZE 236
-#define RX_DIR_HDR_SIZE 24
-#define RX_DIR_ENTRIES ((RX_CDX_BLOCK - RX_DIR_HDR_SIZE) / RX_TAG_HDR_SIZE)
-
+/** One key. Character keys are stored without trailing blanks. */
 typedef struct rx_ent {
-    uint8_t* key;
-    size_t klen;
     uint32_t recno;
+    uint16_t klen;
+    uint8_t key[];
 } rx_ent;
 
 typedef struct rx_tag {
-    char name[12];
-    char key_expr[256];
-    char for_expr[65]; /* 64 on disk + NUL */
-    int flags;
-    rx_ent* ents;
+    char name[RX_TAG_NAME_LEN + 2];
+    char key_expr[RX_CDX_POOL];
+    char for_expr[RX_CDX_POOL];
+    int flags;     /**< RX_TAG_DESC / RX_TAG_UNIQUE */
+    char ktype;    /**< C, N (double), D (date as double), I (int32), L; 0 = unknown */
+    size_t keylen; /**< fixed key length on disk */
+    int building;  /**< filled since the last clear: over-long keys are errors */
+    rx_ent** ents; /**< ascending by key, then recno; valid when sorted */
     size_t n, cap;
+    int sorted;
+    rx_ent** byrec; /**< entry of each record, NULL = none; owns the entries */
+    size_t nbyrec;
     int dirty;
-    int sorted; /**< ents[] sorted when set; cleared on append (lazy sort) */
+    uint32_t file_off; /**< header offset in the file; not yet loaded when != 0 */
+    int file_compact;
 } rx_tag;
 
 struct rx_idx {
     char path[264];
-    int is_cdx;     /* compound CDX vs standalone IDX */
-    int is_ntx;     /* read-only NTX/NDX import */
-    int structural; /* opened automatically with the DBF */
+    int is_cdx;     /**< compound .cdx, as opposed to a single-tag .idx */
+    int is_ntx;     /**< read-only NTX/NDX import */
+    int structural; /**< opened automatically with the DBF */
     int writable;
-    int fd;
+    int on_disk;    /**< the file exists (or existed when last looked at) */
+    int marked;     /**< the on-disk "being changed" mark is set by us */
+    int legacy;     /**< old layout without a place for the mark */
+    uint32_t gen;   /**< change counter kept in the file */
+    int tags_dirty; /**< a tag was added or removed since the last flush */
+    uint8_t* image; /**< file contents while some tag is not loaded yet */
+    size_t image_len;
+    uint64_t f_dev, f_ino; /**< identity of the file version in memory */
+    int64_t f_size, f_mtime_ns;
     rx_tag* tags;
     size_t ntags, captags;
 };
 
 /* cdx.c */
-int rx_cdx_write_tree(int fd, rx_tag* t, uint32_t* next, uint32_t* root_out);
-int rx_cdx_blk_read(int fd, uint32_t blk, uint8_t out[RX_CDX_BLOCK]);
-int rx_cdx_blk_write(int fd, uint32_t blk, const uint8_t buf[RX_CDX_BLOCK]);
-uint16_t rx_cdx_get_u16(const uint8_t* p);
-uint32_t rx_cdx_get_u32(const uint8_t* p);
-uint64_t rx_cdx_get_u64(const uint8_t* p);
-void rx_cdx_wr_u16(uint8_t* p, uint16_t v);
-void rx_cdx_wr_u32(uint8_t* p, uint32_t v);
-void rx_cdx_wr_u64(uint8_t* p, uint64_t v);
-void rx_cdx_tag_clear_ents(rx_tag* t);
-/** Append one entry assuming ascending key order already holds (NTX import). */
-int rx_cdx_tag_push(rx_tag* t, const uint8_t* key, size_t klen, uint32_t recno);
-/** Sorted insert honoring the tag's UNIQUE/DESCENDING flags (lazy: O(1)
- *  append + qsort on first read). */
-int rx_cdx_tag_insert_sorted(rx_tag* t, const uint8_t* key, size_t klen, uint32_t recno);
-/** Sort the entry array if dirty (seek / positional access / flush). */
-void rx_cdx_tag_ensure_sorted(rx_tag* t);
-int rx_cdx_idx_add(rx_dbf* dbf, rx_idx* ix);
-int rx_cdx_idx_add_front(rx_dbf* dbf, rx_idx* ix);
-rx_idx* rx_cdx_idx_new(const char* path, int is_cdx, int is_ntx);
+/** The file is marked, and not by us: its last writer never finished. */
+int rx_cdx_abandoned(rx_idx* ix);
+/** Take our mark off again after a change that touched no key. */
+int rx_cdx_unmark(rx_idx* ix);
+/** Append an empty tag to @p ix. */
+rx_tag* rx_idx_tag_new(rx_idx* ix, const char* name, const char* key, const char* for_expr,
+                       int flags);
+/** Add an entry read from a file; ignores records the table does not have. */
+void rx_tag_load_ent(rx_dbf* dbf, rx_tag* t, const uint8_t* key, size_t klen, uint32_t recno);
+/** Build the sorted array (and drop UNIQUE duplicates). */
+void rx_tag_sort(rx_tag* t);
+/** Drop every entry. */
+void rx_tag_clear(rx_tag* t);
+/** Padding byte that compact files strip from the end of keys. */
+uint8_t rx_tag_pad(const rx_tag* t);
+/** Name of the implicit tag of a single-index file: the file stem. */
+void rx_idx_stem(const char* path, char out[RX_TAG_NAME_LEN + 1]);
 
-/* idx.c */
-int rx_idx_write_file(rx_idx* ix);
+/* cdx_file.c */
+/** Settle the key type where the expression or key width decides it. */
+void rx_tag_infer_type(const rx_dbf* dbf, rx_tag* t);
+/** Read the tag definitions of ix->path. Keys are decoded on first use. */
+int rx_cdx_load(rx_dbf* dbf, rx_idx* ix);
+/** Decode the keys of one tag from ix->image. */
+int rx_cdx_load_keys(rx_dbf* dbf, rx_idx* ix, rx_tag* t);
+/** Write all tags to a new file and move it into place. */
+int rx_cdx_save(rx_idx* ix);
+/** Set the "being changed" mark in the existing file. */
+int rx_cdx_mark(rx_idx* ix);
+/** Remember which version of the file is in memory. */
+void rx_cdx_identity(rx_idx* ix);
+/** Nonzero when the file differs from the version in memory. */
+int rx_cdx_changed(const rx_idx* ix);
 
 /* ntx_read.c */
-int rx_ntx_read_file(rx_dbf* dbf, const char* path, rx_idx* ix);
+int rx_ntx_load(rx_dbf* dbf, rx_idx* ix);
 
 #endif /* REYNARD_CDX_INTERNAL_H */

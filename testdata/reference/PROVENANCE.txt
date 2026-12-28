@@ -8,12 +8,39 @@ entry here listing: producing tool and version, originator, date, and
 redistribution permission. CI refuses compatibility tests when a listed
 file is missing, and files without provenance must never be committed.
 
-Status at M1: no external reference files are committed yet. The
-conformance suite uses the synthetic generated fixtures in
-testdata/gen/ (regenerable via tests/gen_fixtures.py equivalent
-testdata/gen/gen_fixtures.py), which follow docs/formats.md exactly.
+The Visual FoxPro files listed at the end are used by the test suite. Most
+other tests use the synthetic fixtures in testdata/gen/ (regenerable with
+testdata/gen/gen_fixtures.py).
 
 Planned entries (to be filled when real fixtures are contributed):
   # people_fox26.dbf  — FoxPro 2.6a for DOS, CREATE TABLE + APPEND, 2025-xx-xx
   # people_dbase3.dbf — dBase III+ 1.0, ...
   # people_vfp9.dbf   — VFP 9 SP2, ...
+
+calls.dbf calls.CDX calls.FPT, setup.dbf setup.CDX, types.dbf types.CDX
+  Tool:    Microsoft Visual FoxPro (the sample contact database)
+  Source:  the "dbf" Ruby gem, version 5.1.1, spec/fixtures/foxprodb
+           https://github.com/infused/dbf
+  License: MIT, Copyright (c) 2006-2024 Keith Morrison; LICENSES/MIT.txt
+  Used by: reynard-harness foxpro (ctest foxpro_files). Unchanged copies.
+
+cp1251.dbf
+  Tool:    Visual FoxPro table (version 30, code page mark C9)
+  Source:  the "dbf" Ruby gem, version 5.1.1, spec/fixtures
+  License: MIT, as above. Unchanged copy.
+
+go-dbase/employees.dbf .CDX .FPT, EXPENSES.DBC .DCT .DCX, TEST.DBF .FPT
+  Tool:    Visual FoxPro (an expenses sample database, and a table with
+           varchar, varbinary, blob and nullable fields)
+  Source:  the Go module github.com/Valentin-Kaiser/go-dbase, v1.14.6,
+           examples/test_data
+  License: BSD-3-Clause, Copyright (c) 2022 Valentin Kaiser;
+           LICENSES/BSD-3-Clause.txt. Unchanged copies.
+
+blipper/CDATA.DBF CDATA.CDX BYCODE.IDX
+  Tool:    Clipper 5.2e with its FoxPro index driver (DBFCDX), not FoxPro
+  Source:  the Go module github.com/ha1tch/blipper, v0.9.25, cdx/testdata
+           and idx/testdata
+  License: Apache-2.0; LICENSES/Apache-2.0.txt. Unchanged copies.
+
+All of these are used by reynard-harness foxpro (ctest foxpro_files).

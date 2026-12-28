@@ -42,6 +42,8 @@ jobs:
           ./reynard-harness lockrace .test-work
           ./reynard-harness golden tests/golden "$PWD/reynard" testdata/gen .test-work
           ./reynard-harness cdx .test-work
+          ./reynard-harness shared "$PWD/reynard" testdata/gen .test-work
+          ./reynard-harness foxpro "$PWD/reynard" testdata/reference .test-work
 
   build-test-macos:
     # macOS matrix legs run sequentially in ONE job: with three parallel
@@ -74,6 +76,8 @@ jobs:
             ./reynard-harness lockrace .test-work
             ./reynard-harness golden tests/golden "$PWD/reynard" testdata/gen .test-work
             ./reynard-harness cdx .test-work
+            ./reynard-harness shared "$PWD/reynard" testdata/gen .test-work
+            ./reynard-harness foxpro "$PWD/reynard" testdata/reference .test-work
           done
 
   conformance-index:
@@ -142,8 +146,12 @@ jobs:
           path: build/docs/html
 
   fuzz:
-    name: Fuzz libFuzzer fuzz_dbf (spec 12)
+    name: Fuzz ${{ matrix.target }} (spec 12)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [dbf, memo, index, journal, rxp, rpp, prg]
     steps:
       - uses: actions/checkout@v4
       - name: Install clang
@@ -153,17 +161,18 @@ jobs:
           CC=clang cmake -B build-fuzz -DENABLE_FUZZ=on -DRX_WERROR=on \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
-      - name: Build fuzz_dbf
-        run: cmake --build build-fuzz --target fuzz_dbf -j 2
+      - name: Build fuzz_${{ matrix.target }} and the seeds
+        run: cmake --build build-fuzz --target fuzz_${{ matrix.target }} fuzz-seeds -j 2
       - name: Run seed corpus, then fuzz (crash = job failure)
         run: |
-          mkdir -p fuzz-corpus
-          ./build-fuzz/tests/fuzz/fuzz_dbf testdata/gen/fuzz-seeds \
-              -runs=200000 -max_total_time=300 -artifact_prefix=fuzz-corpus/
+          mkdir -p fuzz-corpus corpus
+          ./build-fuzz/tests/fuzz/fuzz_${{ matrix.target }} corpus \
+              build-fuzz/tests/fuzz/fuzz-seeds/${{ matrix.target }} \
+              -runs=200000 -max_total_time=180 -timeout=20 -artifact_prefix=fuzz-corpus/
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: fuzz-corpus
+          name: fuzz-corpus-${{ matrix.target }}
           path: fuzz-corpus/
 
   package:

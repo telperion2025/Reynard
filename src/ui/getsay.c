@@ -47,7 +47,7 @@ static void gs_ensure(getsay* g, size_t need) {
 
 void gs_init(getsay* g, size_t maxhist) {
     memset(g, 0, sizeof(*g));
-    g->maxhist = maxhist ? maxhist : GS_MAXHIST;
+    g->maxhist = maxhist;
     g->hpos = 0;
     g->comp = -1;
     gs_hist_path(g, g->hist_path, sizeof(g->hist_path));
@@ -184,7 +184,7 @@ int gs_hist_down(getsay* g) {
 }
 
 void gs_hist_add(getsay* g, const char* line) {
-    if (!line || !*line) {
+    if (!line || !*line || g->maxhist == 0) {
         return;
     }
     if (g->nhist && g->hist[g->nhist - 1] && strcmp(g->hist[g->nhist - 1], line) == 0) {
@@ -227,6 +227,9 @@ void gs_hist_path(getsay* g, char* out, size_t outsz) {
 }
 
 void gs_hist_load(getsay* g) {
+    if (g->maxhist == 0) {
+        return;
+    }
     FILE* f = fopen(g->hist_path, "r");
     if (!f) {
         return;
@@ -262,7 +265,7 @@ void gs_reset_hist_nav(getsay* g) {
 }
 
 void gs_hist_save(getsay* g) {
-    if (!g->hist_path[0]) {
+    if (!g->hist_path[0] || g->maxhist == 0) {
         return;
     }
     char dir[300];

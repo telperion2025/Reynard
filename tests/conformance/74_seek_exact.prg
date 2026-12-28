@@ -1,9 +1,9 @@
 USE people
 INDEX ON UPPER(name) TAG NM
-SEEK "car"
+SEEK "CAR"
 ? FOUND(), RECNO(), TRIM(name)
 SET EXACT ON
-SEEK "car"
+SEEK "CAR"
 ? FOUND(), EOF()
 SEEK "CAROL"
 ? FOUND(), RECNO(), TRIM(name)

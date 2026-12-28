@@ -44,7 +44,7 @@ void dlg_add_line(rx_win* w, const char* line) {
 void dlg_set_editor(rx_win* w) {
     rx_dlg* d = w->ud;
     d->has_ed = 1;
-    gs_init(&d->ed, 0);
+    gs_init(&d->ed, GS_MAXHIST);
 }
 
 static void dlg_add(rx_dlg* d, const char* line) {

@@ -20,6 +20,7 @@
 
 #if defined(RX_HAVE_NCURSES)
 
+#include <langinfo.h>
 #include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,13 @@
 
 #include "term/mouse.h"
 #include "util/util.h"
+
+#if defined(RX_HAVE_NCURSESW_H) || defined(RX_HAVE_NCURSESW_FLAT)
+#define RX_WIDE_API 1
+#else
+#define RX_WIDE_API 0
+#endif
+static int g_wide = 0; /**< draw and read UTF-8 (else ASCII and line drawing) */
 
 /* Write terminal-mode sequences with write(2), never printf: stdio
    buffering interleaves with curses' own output and splits escape
@@ -61,7 +69,16 @@ static int nc_init(void) {
     if (!getenv("TERM") || !*getenv("TERM")) {
         return R_ERR_NOUI;
     }
-    setlocale(LC_ALL, "");
+    setlocale(LC_CTYPE, ""); /* not LC_NUMERIC: numbers keep their decimal point */
+    int is_utf8 = strcmp(nl_langinfo(CODESET), "UTF-8") == 0;
+    if (rx_term_utf8() == 1 && !is_utf8) {
+        /* curses encodes output with the locale, so it has to be a UTF-8 one */
+        static const char* const names[] = {"C.UTF-8", "C.utf8", "en_US.UTF-8", "UTF-8"};
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && !is_utf8; i++) {
+            is_utf8 = setlocale(LC_CTYPE, names[i]) != NULL;
+        }
+    }
+    g_wide = RX_WIDE_API && is_utf8 && rx_term_utf8() != 0;
     WINDOW* w = initscr();
     if (!w) {
         return R_ERR_NOUI;
@@ -71,7 +88,7 @@ static int nc_init(void) {
     noecho();
     keypad(stdscr, TRUE);
     nonl();
-    int no_mouse = getenv("REYNARD_NO_MOUSE") != NULL;
+    int no_mouse = !rx_term_mouse_on();
     if (!no_mouse) {
         mousemask(ALL_MOUSE_EVENTS | REPORT_MOUSE_POSITION, NULL);
     }
@@ -80,28 +97,26 @@ static int nc_init(void) {
     }
     /* ncurses emits its own XM mouse modes on the first refresh; emit ours
        after it so they actually stick (write(2), never printf, so the bytes
-       cannot interleave with curses output). Enable every protocol tier
-       (spec §5.4): SGR 1006, button-drag 1002, any-motion 1003, legacy
-       1000, urxvt 1015 — the parser pins to whatever arrives first. */
+       cannot interleave with curses output). */
     refresh();
     if (!no_mouse) {
-        raw_write("\x1B[?1000h\x1B[?1002h\x1B[?1003h\x1B[?1015h\x1B[?1006h");
+        raw_write(rx_term_mouse_seq(1));
     }
     return R_OK;
 }
 
 static void nc_shutdown(void) {
-    if (!getenv("REYNARD_NO_MOUSE")) {
+    if (rx_term_mouse_on()) {
         mousemask(0, NULL);
     }
     endwin();
     /* after endwin(): curses is done writing, so this cannot interleave */
-    raw_write("\x1B[?1006l\x1B[?1015l\x1B[?1003l\x1B[?1002l\x1B[?1000l");
+    raw_write(rx_term_mouse_seq(0));
 }
 
-#if !defined(RX_HAVE_NCURSESW_H) && !defined(RX_HAVE_NCURSESW_FLAT)
-/* narrow ncurses (e.g. macOS system 5.7, no ncursesw): draw line-drawing
-   via the alternate charset and transliterate the few other glyphs we use */
+/* narrow ncurses (e.g. macOS system 5.7, no ncursesw), a terminal that is not
+   UTF-8, or --utf8=off: draw line-drawing via the alternate charset and
+   transliterate the few other glyphs we use */
 static int nc_acs_char(uint32_t ch) {
     switch (ch) {
     case 0x2500:
@@ -146,22 +161,20 @@ static char ascii_fallback(uint32_t ch) {
         return '?';
     }
 }
-#endif /* !RX_HAVE_NCURSESW_H */
 
 static void nc_draw(int y, int x, rcell c) {
     uint32_t ch = c.ch ? c.ch : ' ';
     short pair = (short)((c.attr & 0xFF) + 1); /* curses pairs are 1-based */
     attr_t a = COLOR_PAIR(pair);
-#if defined(RX_HAVE_NCURSESW_H) || defined(RX_HAVE_NCURSESW_FLAT)
-    if (ch < 0x80) {
-        mvaddch(y, x, (chtype)(a | (uint8_t)ch));
-    } else {
+#if RX_WIDE_API
+    if (g_wide && ch >= 0x80) {
         cchar_t cc;
         wchar_t wch[2] = {(wchar_t)ch, 0};
         setcchar(&cc, wch, a, pair, NULL);
         mvadd_wch(y, x, &cc);
+        return;
     }
-#else
+#endif
     int ac = nc_acs_char(ch);
     if (ac) {
         attron(A_ALTCHARSET);
@@ -172,7 +185,6 @@ static void nc_draw(int y, int x, rcell c) {
     } else {
         mvaddch(y, x, (chtype)(a | (uint8_t)ascii_fallback(ch)));
     }
-#endif
 }
 
 static int nc_blit(rcell* cells, size_t w, size_t h, struct rrect* damage, size_t n_dmg) {
@@ -223,6 +235,30 @@ static int nc_palette(void (*set_pair)(int idx, uint8_t fg, uint8_t bg)) {
         set_pair(i, (uint8_t)fg, (uint8_t)bg);
     }
     return R_OK;
+}
+
+/* getch() hands out a multi-byte character one byte at a time; the rest of it
+   is already waiting when the first byte is read */
+static uint32_t read_utf8_tail(uint8_t lead) {
+    char buf[4];
+    size_t n = 1;
+    size_t want = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+    buf[0] = (char)lead;
+    timeout(20);
+    while (n < want) {
+        int c = getch();
+        if (c == ERR) {
+            break;
+        }
+        if (c < 0x80 || c > 0xBF) {
+            ungetch(c);
+            break;
+        }
+        buf[n++] = (char)c;
+    }
+    uint32_t cp;
+    utf8_decode(buf, n, &cp);
+    return cp;
 }
 
 static int nc_btn_down = 0; /**< button-1 held: press repeats become drags */
@@ -383,9 +419,10 @@ static int nc_poll(revent* out, uint32_t timeout_ms) {
         } else if (ch >= 32 && ch < 127) {
             out->u.k.sym = RXK_BASE;
             out->u.k.cp = (uint32_t)ch;
-        } else if (ch >= 128) {
+        } else if (ch >= 128 && ch < 256) {
             out->u.k.sym = RXK_BASE;
-            out->u.k.cp = (uint32_t)ch;
+            out->u.k.cp = g_wide ? read_utf8_tail((uint8_t)ch) : (uint32_t)ch;
+            timeout((int)timeout_ms);
         } else {
             out->u.k.sym = RXK_NONE;
         }

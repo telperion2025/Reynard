@@ -40,6 +40,7 @@ void rx_ctx_init(rx_ctx* ctx, FILE* out, int test_mode) {
     ctx->set.safety = 1;
     ctx->set.clock = 0;
     ctx->set.mouse = 1;
+    ctx->history_max = 1000;
     ctx->set.decimals = 2;
     ctx->set.date_fmt = 0;
     ctx->set.exclusive = 1; /* FoxPro default: SET EXCLUSIVE ON */
@@ -101,10 +102,7 @@ void rx_ctx_free(rx_ctx* ctx) {
     rx_memvar_clear(ctx);
 }
 
-int rx_out(rx_ctx* ctx, const char* s, size_t n) {
-    if (!ctx->set.console) {
-        return R_OK;
-    }
+static int out_raw(rx_ctx* ctx, const char* s, size_t n) {
     if (ctx->out_fn) {
         return ctx->out_fn(ctx->out_ud, s, n);
     }
@@ -115,6 +113,28 @@ int rx_out(rx_ctx* ctx, const char* s, size_t n) {
         return R_ERR_IO_WRITE;
     }
     return R_OK;
+}
+
+int rx_out_endline(rx_ctx* ctx) {
+    if (!ctx->line_open) {
+        return R_OK;
+    }
+    ctx->line_open = 0;
+    return out_raw(ctx, "\n", 1);
+}
+
+int rx_out_finish(rx_ctx* ctx) {
+    int rc = ctx->line_open == RX_LINE_OPEN ? rx_out_endline(ctx) : R_OK;
+    ctx->line_open = 0;
+    return rc;
+}
+
+int rx_out(rx_ctx* ctx, const char* s, size_t n) {
+    if (!ctx->set.console || n == 0) {
+        return R_OK;
+    }
+    int rc = rx_out_endline(ctx);
+    return rc == R_OK ? out_raw(ctx, s, n) : rc;
 }
 
 int rx_outs(rx_ctx* ctx, const char* s) {
@@ -181,7 +201,7 @@ int rx_eval_str(rx_ctx* ctx, const char* src, rval* out, r_err* err) {
     size_t ntok;
     memset(err, 0, sizeof(*err));
     /* M5: macro expansion also applies to typed expressions (&var) */
-    char* expanded = rx_macro_expand(ctx, src, err);
+    char* expanded = rx_macro_expand(ctx, src, ST_EMPTY, err);
     if (!expanded) {
         return err->code;
     }
@@ -260,6 +280,11 @@ int rx_func_id(const char* name, r_err* err) {
         snprintf(err->msg, sizeof(err->msg), "Undefined function %s", name);
     }
     return found;
+}
+
+/* is it the whole name of a built-in function, not an abbreviation? */
+static int func_is_exact(int fid, const char* name) {
+    return fid >= 0 && rx_strcasecmp(groups[fid / 100000].defs[fid % 100000].name, name) == 0;
 }
 
 int rx_func_call(rx_ctx* ctx, int fid, size_t argc, const rval* argv, rval* out, r_err* err) {
@@ -356,17 +381,19 @@ static int rval_to_display(rx_ctx* ctx, const rval* v, strbuf* sb) {
     return R_OK;
 }
 
-/* string comparison per SET EXACT (spec §7.6) */
-static int str_eq(rx_ctx* ctx, const r_str* a, const r_str* b, int exact) {
-    (void)ctx;
-    if (exact) {
-        return rstr_cmp(a, b) == 0;
+/* "=" per SET EXACT (spec §7.6). ON: the shorter side is padded with blanks.
+   OFF: the left side only has to begin with the right one. */
+int rx_str_eq(const char* a, size_t na, const char* b, size_t nb, int exact) {
+    if (!exact) {
+        return na >= nb && (nb == 0 || memcmp(a, b, nb) == 0);
     }
-    size_t n = a->n > b->n ? a->n : b->n;
-    for (size_t i = 0; i < n; i++) {
-        char ca = i < a->n ? a->utf8[i] : ' ';
-        char cb = i < b->n ? b->utf8[i] : ' ';
-        if (ca != cb) {
+    size_t n = na < nb ? na : nb;
+    if (n && memcmp(a, b, n) != 0) {
+        return 0;
+    }
+    const char* rest = na > nb ? a : b;
+    for (size_t i = n; i < (na > nb ? na : nb); i++) {
+        if (rest[i] != ' ') {
             return 0;
         }
     }
@@ -400,6 +427,14 @@ static int vm_fail(rx_ctx* ctx, r_err* err, int code, int line, int col, const c
 }
 
 static int load_var(rx_ctx* ctx, const char* name, rval* out, r_err* err, int line, int col) {
+    /* a field of the current table hides a memvar of the same name; m.name
+       reaches the memvar. Names longer than a field's are memvars first. */
+    rx_dbf* dbf = NULL;
+    size_t idx;
+    int has_field = rx_wa_dbf(0, &dbf) == R_OK && rx_dbf_field_index(dbf, name, &idx) == R_OK;
+    if (has_field && strlen(name) <= 10) {
+        return rx_dbf_get(dbf, idx, out);
+    }
     rx_memvar* mv = rx_memvar_find(ctx, name);
     if (mv && mv->is_array) {
         /* bare array name in an expression: FoxPro yields element 1 (AELEMENT 1) */
@@ -410,7 +445,7 @@ static int load_var(rx_ctx* ctx, const char* name, rval* out, r_err* err, int li
         }
         *out = mv->aelem[0];
         if (out->t == RX_T_C && out->u.c.utf8) {
-            out->u.c.utf8 = rx_strdup(out->u.c.utf8);
+            out->u.c.utf8 = rx_memdup0(out->u.c.utf8, mv->aelem[0].u.c.n);
             out->u.c.n = mv->aelem[0].u.c.n;
         } else if (out->t == RX_T_M && out->u.memo.loaded) {
             r_str* c = malloc(sizeof(r_str));
@@ -419,7 +454,8 @@ static int load_var(rx_ctx* ctx, const char* name, rval* out, r_err* err, int li
             }
             c->n = mv->aelem[0].u.memo.loaded->n;
             c->utf8 =
-                rx_strdup(mv->aelem[0].u.memo.loaded->utf8 ? mv->aelem[0].u.memo.loaded->utf8 : "");
+                rx_memdup0(mv->aelem[0].u.memo.loaded->utf8 ? mv->aelem[0].u.memo.loaded->utf8 : "",
+                           mv->aelem[0].u.memo.loaded->utf8 ? mv->aelem[0].u.memo.loaded->n : 0);
             out->u.memo.loaded = c;
         }
         return R_OK;
@@ -428,7 +464,7 @@ static int load_var(rx_ctx* ctx, const char* name, rval* out, r_err* err, int li
         rx_rval_free(out);
         *out = mv->val;
         if (mv->val.t == RX_T_C && mv->val.u.c.utf8) {
-            out->u.c.utf8 = rx_strdup(mv->val.u.c.utf8);
+            out->u.c.utf8 = rx_memdup0(mv->val.u.c.utf8, mv->val.u.c.n);
             out->u.c.n = mv->val.u.c.n;
         } else if (mv->val.t == RX_T_M) {
             out->u.memo.blk = mv->val.u.memo.blk;
@@ -439,19 +475,15 @@ static int load_var(rx_ctx* ctx, const char* name, rval* out, r_err* err, int li
                     RX_FATAL("out of memory");
                 }
                 c->n = mv->val.u.memo.loaded->n;
-                c->utf8 = rx_strdup(mv->val.u.memo.loaded->utf8 ? mv->val.u.memo.loaded->utf8 : "");
+                c->utf8 = rx_memdup0(mv->val.u.memo.loaded->utf8 ? mv->val.u.memo.loaded->utf8 : "",
+                                     mv->val.u.memo.loaded->utf8 ? mv->val.u.memo.loaded->n : 0);
                 out->u.memo.loaded = c;
             }
         }
         return R_OK;
     }
-    /* fall back to field of current work area */
-    rx_dbf* dbf;
-    if (rx_wa_dbf(0, &dbf) == R_OK) {
-        size_t idx;
-        if (rx_dbf_field_index(dbf, name, &idx) == R_OK) {
-            return rx_dbf_get(dbf, idx, out);
-        }
+    if (has_field) {
+        return rx_dbf_get(dbf, idx, out);
     }
     return vm_fail(ctx, err, R_ERR_VAR, line, col, "Variable not found");
 }
@@ -470,6 +502,11 @@ static int load_field(rx_ctx* ctx, const char* name, rval* out, r_err* err, int 
     memcpy(alias, name, al);
     alias[al] = '\0';
     const char* fld = arrow + 2;
+    if (strcmp(alias, "M") == 0) { /* m->name: always the memvar */
+        char mv[140];
+        snprintf(mv, sizeof(mv), "M.%.120s", fld);
+        return load_var(ctx, mv, out, err, line, col);
+    }
     int area = -1;
     for (int i = 1; i <= 255; i++) {
         if (rx_wa_used(i)) {
@@ -520,7 +557,7 @@ static int bin_arith(rx_ctx* ctx, rval* a, rval* b, int op, rval* out, r_err* er
             if (y == 0) {
                 return vm_fail(ctx, err, R_ERR_DIVZERO, line, col, "Division by zero");
             }
-            r = fmod(x, y);
+            r = rx_mod(x, y);
             break;
         case OP_POW:
             r = pow(x, y);
@@ -547,7 +584,7 @@ static int bin_arith(rx_ctx* ctx, rval* a, rval* b, int op, rval* out, r_err* er
         return R_OK;
     }
     if (op == OP_MINUS && a->t == RX_T_C && b->t == RX_T_C) {
-        /* FoxPro: trailing spaces of the left operand shift into the gap */
+        /* FoxPro: trailing spaces of the left operand move to the end */
         size_t an = a->u.c.n;
         while (an > 0 && a->u.c.utf8[an - 1] == ' ') {
             an--;
@@ -556,6 +593,9 @@ static int bin_arith(rx_ctx* ctx, rval* a, rval* b, int op, rval* out, r_err* er
         sb_init(&sb);
         sb_put(&sb, a->u.c.utf8, an);
         sb_put(&sb, b->u.c.utf8, b->u.c.n);
+        for (; an < a->u.c.n; an++) {
+            sb_putc(&sb, ' ');
+        }
         if (!sb.buf) {
             sb_putc(&sb, '\0');
             sb.len = 0;
@@ -563,56 +603,56 @@ static int bin_arith(rx_ctx* ctx, rval* a, rval* b, int op, rval* out, r_err* er
         rval_set_str(out, sb.buf, sb.len);
         return R_OK;
     }
-    if (op == OP_PLUS && a->t == RX_T_D && is_numlike(b)) {
-        long j = rx_julian(a->u.d.y, a->u.d.m, a->u.d.d) + (long)as_num(b);
-        int y, m, d;
-        rx_civil(j, &y, &m, &d);
+    if (op == OP_PLUS && is_numlike(a) && (b->t == RX_T_D || b->t == RX_T_T)) {
+        rval* t = a;
+        a = b;
+        b = t;
+    }
+    if ((op == OP_PLUS || op == OP_MINUS) && (a->t == RX_T_D || a->t == RX_T_T) &&
+        (is_numlike(b) || (op == OP_MINUS && b->t == a->t))) {
+        /* dates count in days, datetimes in seconds; the empty date stays
+           empty, and is no distance from anything */
+        int is_t = a->t == RX_T_T;
+        r_date da = is_t ? a->u.tm.d : a->u.d;
+        if (!is_numlike(b)) {
+            r_date db = is_t ? b->u.tm.d : b->u.d;
+            double days = 0;
+            if (da.y && db.y) {
+                days = (double)(rx_julian(da.y, da.m, da.d) - rx_julian(db.y, db.m, db.d));
+            }
+            out->t = RX_T_N;
+            out->u.n.d = is_t && da.y && db.y
+                             ? days * 86400 + (double)(a->u.tm.ms - b->u.tm.ms) / 1000.0
+                             : days;
+            out->u.n.dec = is_t ? ctx->set.decimals : 0;
+            return R_OK;
+        }
+        if (da.y == 0) {
+            *out = *a;
+            return R_OK;
+        }
+        double by = op == OP_PLUS ? as_num(b) : -as_num(b);
+        if (!(fabs(by) < 1e12)) {
+            return vm_fail(ctx, err, R_ERR_RANGE, line, col, "Date out of range");
+        }
+        long j = rx_julian(da.y, da.m, da.d);
+        if (is_t) {
+            int64_t ms = a->u.tm.ms + llround(by * 1000);
+            int64_t day = ms >= 0 ? ms / 86400000 : -((86399999 - ms) / 86400000);
+            j += (long)day;
+            out->u.tm.ms = (int32_t)(ms - day * 86400000);
+        } else {
+            j += (long)by;
+        }
+        int y = 0, m = 0, d = 0;
+        if (labs(j) < 4000000) {
+            rx_civil(j, &y, &m, &d);
+        }
         if (y < 1 || y > 9999) {
             return vm_fail(ctx, err, R_ERR_RANGE, line, col, "Date out of range");
         }
-        out->t = RX_T_D;
-        out->u.d.y = (int16_t)y;
-        out->u.d.m = (int16_t)m;
-        out->u.d.d = (int16_t)d;
-        return R_OK;
-    }
-    if (op == OP_MINUS && a->t == RX_T_D && is_numlike(b)) {
-        long j = rx_julian(a->u.d.y, a->u.d.m, a->u.d.d) - (long)as_num(b);
-        int y, m, d;
-        rx_civil(j, &y, &m, &d);
-        if (y < 1 || y > 9999) {
-            return vm_fail(ctx, err, R_ERR_RANGE, line, col, "Date out of range");
-        }
-        out->t = RX_T_D;
-        out->u.d.y = (int16_t)y;
-        out->u.d.m = (int16_t)m;
-        out->u.d.d = (int16_t)d;
-        return R_OK;
-    }
-    if (op == OP_MINUS && a->t == RX_T_D && b->t == RX_T_D) {
-        long j1 = rx_julian(a->u.d.y, a->u.d.m, a->u.d.d);
-        long j2 = rx_julian(b->u.d.y, b->u.d.m, b->u.d.d);
-        out->t = RX_T_N;
-        out->u.n.d = (double)(j1 - j2);
-        out->u.n.dec = 0;
-        return R_OK;
-    }
-    if (op == OP_PLUS && a->t == RX_T_T && is_numlike(b)) {
-        out->t = RX_T_T;
-        out->u.tm = a->u.tm;
-        out->u.tm.ms += (int32_t)(as_num(b) * 1000);
-        return R_OK;
-    }
-    if (op == OP_MINUS && a->t == RX_T_T && is_numlike(b)) {
-        out->t = RX_T_T;
-        out->u.tm = a->u.tm;
-        out->u.tm.ms -= (int32_t)(as_num(b) * 1000);
-        return R_OK;
-    }
-    if (op == OP_MINUS && a->t == RX_T_T && b->t == RX_T_T) {
-        out->t = RX_T_N;
-        out->u.n.d = (double)(a->u.tm.ms - b->u.tm.ms) / 1000.0;
-        out->u.n.dec = ctx->set.decimals;
+        out->t = a->t;
+        *(is_t ? &out->u.tm.d : &out->u.d) = (r_date){(int16_t)y, (int16_t)m, (int16_t)d};
         return R_OK;
     }
     return vm_fail(ctx, err, R_ERR_TYPE, line, col, "Operator/operand type mismatch");
@@ -670,13 +710,13 @@ static int bin_cmp(rx_ctx* ctx, rval* a, rval* b, int op, rval* out, r_err* err,
         b = (rval*)as_str_view(b, &tb);
         switch (op) {
         case OP_EQ:
-            res = str_eq(ctx, &a->u.c, &b->u.c, ctx->set.exact);
+            res = rx_str_eq(a->u.c.utf8, a->u.c.n, b->u.c.utf8, b->u.c.n, ctx->set.exact);
             break;
         case OP_EEQ:
             res = rstr_cmp(&a->u.c, &b->u.c) == 0;
             break;
         case OP_NE:
-            res = !str_eq(ctx, &a->u.c, &b->u.c, ctx->set.exact);
+            res = !rx_str_eq(a->u.c.utf8, a->u.c.n, b->u.c.utf8, b->u.c.n, ctx->set.exact);
             break;
         case OP_LT:
             res = str_rel(&a->u.c, &b->u.c) < 0;
@@ -771,6 +811,45 @@ static int bin_cmp(rx_ctx* ctx, rval* a, rval* b, int op, rval* out, r_err* err,
     }
     out->t = RX_T_L;
     out->u.l = res ? L_T : L_F;
+    return R_OK;
+}
+
+/* stack: name, 1 or 2 subscripts. Replaces them with the array element. */
+static int load_element(rx_ctx* ctx, rval* stack, int* spp, int argc, r_err* err) {
+    int at = *spp - argc - 1; /* the name */
+    if (argc < 1 || argc > 2) {
+        return vm_fail(ctx, err, R_ERR_SYNTAX, 0, 0, "An array has one or two subscripts");
+    }
+    if (at < 0 || stack[at].t != RX_T_C) {
+        return vm_fail(ctx, err, R_ERR_STACK, 0, 0, "Stack underflow");
+    }
+    size_t ix[2] = {1, 0}; /* 0: no second subscript */
+    for (int i = 0; i < argc; i++) {
+        double d = 1;
+        if (!is_numlike(&stack[at + 1 + i])) {
+            return vm_fail(ctx, err, R_ERR_TYPE, 0, 0, "Array index must be numeric");
+        }
+        rv_to_num(&stack[at + 1 + i], &d);
+        ix[i] = rx_array_index(d);
+    }
+    rval res;
+    rx_rval_undef(&res);
+    const char* name = stack[at].u.c.utf8;
+    int rc = rx_array_get(ctx, name ? name : "", ix[0], ix[1], &res);
+    if (rc == R_ERR_TYPE) {
+        return vm_fail(ctx, err, R_ERR_VAR, 0, 0, "Variable is not an array");
+    }
+    if (rc == R_ERR_RANGE) {
+        return vm_fail(ctx, err, R_ERR_RANGE, 0, 0, "Array index out of range");
+    }
+    if (rc != R_OK) {
+        return rc;
+    }
+    for (int i = at; i < *spp; i++) {
+        rx_rval_free(&stack[i]);
+    }
+    stack[at] = res;
+    *spp = at + 1;
     return R_OK;
 }
 
@@ -1049,15 +1128,32 @@ int rx_vm_run(rx_ctx* ctx, const rx_code* code, rval* out, r_err* err) {
             r_err ferr;
             memset(&ferr, 0, sizeof(ferr));
             int fid = rx_func_id(fname ? fname : "", &ferr);
+            if (argc >= 1 && argc <= 2 && !func_is_exact(fid, fname ? fname : "")) {
+                rx_memvar* mv = rx_memvar_find(ctx, fname ? fname : "");
+                if (mv && mv->is_array) { /* a(1) is the same as a[1] */
+                    rc = load_element(ctx, stack, &sp, (int)argc, err);
+                    if (rc != R_OK) {
+                        goto done;
+                    }
+                    break;
+                }
+            }
             rval res;
             rx_rval_undef(&res);
             if (fid < 0) {
                 /* M5: user-defined function (FUNCTION name ... ENDFUNC) */
+                memset(&ferr, 0, sizeof(ferr));
                 rc = rx_call_proc(ctx, fname ? fname : "", argc, &stack[sp - argc], &res, &ferr);
                 if (rc != R_OK) {
-                    char umsg[160];
-                    snprintf(umsg, sizeof(umsg), "Undefined function %s", fname ? fname : "");
-                    rc = vm_fail(ctx, err, R_ERR_UNDEF_FUNC, 0, 0, umsg);
+                    if (ferr.code == R_ERR_UNDEF_FUNC) {
+                        snprintf(ferr.msg, sizeof(ferr.msg), "Undefined function %.100s",
+                                 fname ? fname : "");
+                    }
+                    if (ferr.code) {
+                        rc = vm_fail(ctx, err, ferr.code, 0, 0, ferr.msg);
+                    } else if (err != &ctx->err) {
+                        *err = ctx->err; /* raised inside the function */
+                    }
                     goto done;
                 }
             } else {
@@ -1074,49 +1170,12 @@ int rx_vm_run(rx_ctx* ctx, const rx_code* code, rval* out, r_err* err) {
             stack[sp++] = res;
             break;
         }
-        case BOP_ARRAY_LOAD: {
-            /* stack: name(str), idx1, ..., idxN ; arg = N (1 or 2) */
-            uint32_t argc = arg;
-            if (sp < (int)argc + 1 || stack[sp - (int)argc - 1].t != RX_T_C) {
-                rc = vm_fail(ctx, err, R_ERR_STACK, 0, 0, "Stack underflow");
-                goto done;
-            }
-            const char* name = stack[sp - (int)argc - 1].u.c.utf8;
-            double di = 1, dj = 1;
-            if (argc >= 1) {
-                if (!is_numlike(&stack[sp - argc])) {
-                    rc = vm_fail(ctx, err, R_ERR_TYPE, 0, 0, "Array index must be numeric");
-                    goto done;
-                }
-                rv_to_num(&stack[sp - argc], &di);
-            }
-            if (argc >= 2) {
-                if (!is_numlike(&stack[sp - argc + 1])) {
-                    rc = vm_fail(ctx, err, R_ERR_TYPE, 0, 0, "Array index must be numeric");
-                    goto done;
-                }
-                rv_to_num(&stack[sp - argc + 1], &dj);
-            }
-            rval res;
-            rx_rval_undef(&res);
-            rc = rx_array_get(ctx, name ? name : "", (size_t)(di < 1 ? 1 : di),
-                              (size_t)(dj < 1 ? 1 : dj), &res);
+        case BOP_ARRAY_LOAD:
+            rc = load_element(ctx, stack, &sp, (int)arg, err);
             if (rc != R_OK) {
-                if (rc == R_ERR_TYPE) {
-                    rc = vm_fail(ctx, err, R_ERR_VAR, 0, 0, "Variable is not an array");
-                } else if (rc == R_ERR_RANGE) {
-                    rc = vm_fail(ctx, err, R_ERR_RANGE, 0, 0, "Array index out of range");
-                }
                 goto done;
             }
-            rx_rval_free(&stack[sp - (int)argc - 1]);
-            for (uint32_t i = 0; i < argc; i++) {
-                rx_rval_free(&stack[sp - argc + i]);
-            }
-            sp -= (int)argc + 1;
-            stack[sp++] = res;
             break;
-        }
         default:
             rc = vm_fail(ctx, err, R_ERR_SYNTAX, 0, 0, "Bad bytecode");
             goto done;
@@ -1270,6 +1329,30 @@ const char* rx_packed_source(rx_ctx* ctx, const char* stem) {
     return NULL;
 }
 
+int rx_on_key_set(rx_ctx* ctx, const char* key, const char* cmd) {
+    char up[sizeof(ctx->on_key_name[0])];
+    size_t n = strlen(key);
+    if (n == 0 || n >= sizeof(up) || strlen(cmd) >= sizeof(ctx->on_key_cmd[0])) {
+        return R_ERR_RANGE;
+    }
+    for (size_t i = 0; i <= n; i++) {
+        up[i] = (char)toupper((unsigned char)key[i]);
+    }
+    size_t k = 0;
+    while (k < ctx->non_key && strcmp(ctx->on_key_name[k], up) != 0) {
+        k++;
+    }
+    if (k == ctx->non_key) {
+        if (k >= sizeof(ctx->on_key_name) / sizeof(ctx->on_key_name[0])) {
+            return R_ERR_RANGE;
+        }
+        ctx->non_key++;
+    }
+    snprintf(ctx->on_key_name[k], sizeof(ctx->on_key_name[k]), "%s", up);
+    snprintf(ctx->on_key_cmd[k], sizeof(ctx->on_key_cmd[k]), "%s", cmd);
+    return R_OK;
+}
+
 /* M9 9.7: ON KEY LABEL command lookup (key name matched case-insensitively) */
 const char* rx_on_key_cmd(rx_ctx* ctx, const char* key) {
     if (!key) {
@@ -1326,6 +1409,76 @@ void rx_frame_free(rx_ctx* ctx, rx_frame* f) {
     f->nvars = f->capvars = 0;
 }
 
+/* a new variable of the innermost frame; no value means .F. */
+static void bind_param(rx_ctx* ctx, const char* name, const rval* v) {
+    rx_memvar_private(ctx, name);
+    rval f;
+    rx_rval_undef(&f);
+    f.t = RX_T_L;
+    f.u.l = L_F;
+    rx_memvar_set(ctx, name, v ? v : &f);
+}
+
+/* a new frame on top of the call stack; NULL with err filled when it is full */
+static rx_frame* enter_frame(rx_ctx* ctx, r_err* err) {
+    int depth = 0;
+    for (rx_frame* f = ctx->frame; f; f = f->up) {
+        depth++;
+    }
+    if (depth >= 64) {
+        err->code = R_ERR_STACK;
+        snprintf(err->msg, sizeof(err->msg), "Procedure call depth limit (64)");
+        return NULL;
+    }
+    rx_frame* fr = calloc(1, sizeof(*fr));
+    if (!fr) {
+        RX_FATAL("out of memory");
+    }
+    fr->up = ctx->frame;
+    ctx->frame = fr;
+    return fr;
+}
+
+static void set_args(rx_frame* fr, size_t argc, const rval* argv) {
+    if (!argc) {
+        return;
+    }
+    fr->args = calloc(argc, sizeof(rval));
+    if (!fr->args) {
+        RX_FATAL("out of memory");
+    }
+    for (size_t i = 0; i < argc; i++) {
+        rx_rval_deep(&fr->args[i], &argv[i]);
+    }
+    fr->nargs = argc;
+}
+
+static void drop_args(rx_frame* fr) {
+    for (size_t i = 0; i < fr->nargs; i++) {
+        rx_rval_free(&fr->args[i]);
+    }
+    free(fr->args);
+    fr->args = NULL;
+    fr->nargs = 0;
+}
+
+/* back to the caller's frame; fails when arguments were passed but never
+   taken by a PARAMETERS statement */
+static int leave_frame(rx_ctx* ctx, rx_frame* fr, const char* name, int rc, r_err* err) {
+    if (rc == R_OK && fr->nargs && !ctx->abort && !ctx->quit) {
+        rc = err->code = R_ERR_SYNTAX;
+        snprintf(err->msg, sizeof(err->msg), "%.60s was given arguments but has no PARAMETERS",
+                 name);
+    }
+    drop_args(fr);
+    rx_frame_free(ctx, fr);
+    ctx->frame = fr->up;
+    free(fr);
+    return rc;
+}
+
+/* On failure err is filled for a bad call; when it stays empty the error was
+   raised inside the procedure and is in ctx->err. */
 int rx_call_proc(rx_ctx* ctx, const char* name, size_t argc, const rval* argv, rval* out,
                  r_err* err) {
     rx_proc* pr = find_proc(ctx, name);
@@ -1334,95 +1487,79 @@ int rx_call_proc(rx_ctx* ctx, const char* name, size_t argc, const rval* argv, r
         snprintf(err->msg, sizeof(err->msg), "Undefined procedure %s", name);
         return err->code;
     }
-    if (argc > pr->nparams) {
+    if (pr->nparams && argc > pr->nparams) {
         err->code = R_ERR_SYNTAX;
         snprintf(err->msg, sizeof(err->msg), "Too many arguments to %s", pr->name);
         return err->code;
     }
-    int depth = 0;
-    for (rx_frame* f = ctx->frame; f; f = f->up) {
-        depth++;
-    }
-    if (depth >= 64) {
-        err->code = R_ERR_STACK;
-        snprintf(err->msg, sizeof(err->msg), "Procedure call depth limit (64)");
+    rx_frame* fr = enter_frame(ctx, err);
+    if (!fr) {
         return err->code;
     }
-    rx_frame fr;
-    memset(&fr, 0, sizeof(fr));
-    fr.up = ctx->frame;
-    ctx->frame = &fr;
-    for (size_t i = 0; i < pr->nparams; i++) {
-        /* create in frame and set value */
-        rx_memvar* mv = NULL;
-        if (fr.nvars == fr.capvars) {
-            size_t nc = fr.capvars ? fr.capvars * 2 : 8;
-            rx_memvar* nv = realloc(fr.vars, nc * sizeof(rx_memvar));
-            if (!nv) {
-                RX_FATAL("out of memory");
-            }
-            fr.vars = nv;
-            fr.capvars = nc;
+    if (pr->nparams) {
+        for (size_t i = 0; i < pr->nparams; i++) {
+            bind_param(ctx, pr->params[i], i < argc ? &argv[i] : NULL);
         }
-        mv = &fr.vars[fr.nvars++];
-        memset(mv, 0, sizeof(*mv));
-        snprintf(mv->name, sizeof(mv->name), "%s", pr->params[i]);
-        rx_rval_undef(&mv->val);
-        if (i < argc) {
-            /* LPARAMETERS: by reference — share via shallow copy is wrong for
-               later writes; v1 passes by value (deviation noted) */
-            rx_memvar_set(ctx, mv->name, &argv[i]);
-        }
+    } else {
+        set_args(fr, argc, argv);
     }
     ctx->returning = 0;
     rx_rval_free(&ctx->retval);
     rx_rval_undef(&ctx->retval);
     int rc = exec_list(ctx, pr->body, pr->nbody);
-    int prc = ctx->returning;
-    (void)prc;
     ctx->returning = 0;
+    rc = leave_frame(ctx, fr, pr->name, rc, err);
     if (rc != R_OK) {
-        rx_frame_free(ctx, &fr);
-        ctx->frame = fr.up;
         return rc;
     }
     *out = ctx->retval; /* transfer */
     rx_rval_undef(&ctx->retval);
-    rx_frame_free(ctx, &fr);
-    ctx->frame = fr.up;
+    if (out->t == RX_T_U) { /* no RETURN value */
+        out->t = RX_T_L;
+        out->u.l = L_T;
+    }
     return R_OK;
 }
 
 /* ---- M5 command handlers that live in vm.c ---- */
 
-int rx_cmd_do(rx_ctx* ctx, rx_stmt* s) {
-    /* FoxPro: DO foo runs procedure foo, or loads and runs foo.prg when no
-       procedure of that name is defined (file fallback, M7 screen gate).
-       M9 9.6: inside a .rpp, packed sources win over the file system. */
-    if (!find_proc(ctx, s->target)) {
-        const char* packed = rx_packed_source(ctx, s->target);
-        if (packed) {
-            char nm[320];
-            snprintf(nm, sizeof(nm), "%.250s!%.60s", ctx->rpp_path[0] ? ctx->rpp_path : "app.rpp",
-                     s->target);
-            int rc = rx_run_source(ctx, packed, nm);
-            if (rc != R_OK) {
-                return rx_raise(ctx, rc, s->line, s->col, "Cannot run packed %s", s->target);
-            }
-            return R_OK;
-        }
-        char path[600];
-        if (strchr(s->target, '.') || strchr(s->target, '/')) {
-            snprintf(path, sizeof(path), "%s", s->target);
-        } else {
-            snprintf(path, sizeof(path), "%s.prg", s->target);
-        }
-        int rc = rx_run_file(ctx, path);
-        if (rc != R_OK) {
-            return rx_raise(ctx, rc, s->line, s->col, "Cannot run %s", path);
-        }
-        return R_OK;
+/* FoxPro: DO foo runs procedure foo, or loads and runs foo.prg when no
+   procedure of that name is defined (file fallback, M7 screen gate).
+   M9 9.6: inside a .rpp, packed sources win over the file system. */
+static int do_file(rx_ctx* ctx, rx_stmt* s, size_t na, const rval* args, r_err* err) {
+    rx_frame* fr = enter_frame(ctx, err);
+    if (!fr) {
+        return err->code;
     }
+    set_args(fr, na, args);
+    int rc;
+    char prog[sizeof(ctx->prog)];
+    snprintf(prog, sizeof(prog), "%s", ctx->prog);
+    const char* src = ctx->src;
+    const char* packed = rx_packed_source(ctx, s->target);
+    char path[600];
+    if (packed) {
+        snprintf(path, sizeof(path), "%.250s!%.60s", ctx->rpp_path[0] ? ctx->rpp_path : "app.rpp",
+                 s->target);
+        rc = rx_run_source(ctx, packed, path);
+    } else {
+        const char* ext = strchr(s->target, '.') || strchr(s->target, '/') ? "" : ".prg";
+        snprintf(path, sizeof(path), "%s%s", s->target, ext);
+        rc = rx_run_file(ctx, path);
+    }
+    ctx->returning = 0; /* RETURN ends that file, not this one */
+    rc = leave_frame(ctx, fr, path, rc, err);
+    if (rc == R_OK) {
+        snprintf(ctx->prog, sizeof(ctx->prog), "%s", prog);
+        ctx->src = src;
+    } else if (!ctx->err.code && !err->code) {
+        err->code = rc;
+        snprintf(err->msg, sizeof(err->msg), "Cannot run %.200s", path);
+    }
+    return rc;
+}
+
+int rx_cmd_do(rx_ctx* ctx, rx_stmt* s) {
     rval* args = NULL;
     size_t na = s->nexpr;
     if (na) {
@@ -1442,20 +1579,25 @@ int rx_cmd_do(rx_ctx* ctx, rx_stmt* s) {
             }
         }
     }
-    rval out;
-    rx_rval_undef(&out);
     r_err err;
     memset(&err, 0, sizeof(err));
-    int rc = rx_call_proc(ctx, s->target, na, args, &out, &err);
-    rx_rval_free(&out);
+    int rc;
+    if (find_proc(ctx, s->target)) {
+        rval out;
+        rx_rval_undef(&out);
+        rc = rx_call_proc(ctx, s->target, na, args, &out, &err);
+        rx_rval_free(&out);
+    } else {
+        rc = do_file(ctx, s, na, args, &err);
+    }
     for (size_t i = 0; i < na; i++) {
         rx_rval_free(&args[i]);
     }
     free(args);
-    if (rc != R_OK) {
+    if (rc != R_OK && err.code) {
         return rx_raise(ctx, err.code, s->line, s->col, "%s", err.msg);
     }
-    return R_OK;
+    return rc; /* an error inside has been raised there, with its own line */
 }
 
 int rx_cmd_return(rx_ctx* ctx, rx_stmt* s) {
@@ -1472,13 +1614,17 @@ int rx_cmd_return(rx_ctx* ctx, rx_stmt* s) {
 }
 
 int rx_cmd_parameters(rx_ctx* ctx, rx_stmt* s, int lpar) {
-    (void)lpar; /* by-reference binding lands with the full M5 parameter model */
-    /* positional binding already happened in rx_call_proc; a PARAMETERS
-       list inside a body just ensures the names exist in the frame */
+    (void)lpar; /* arguments are passed by value either way */
+    rx_frame* fr = ctx->frame;
+    if (fr && fr->nargs > s->nstrs) {
+        drop_args(fr);
+        return rx_raise(ctx, R_ERR_SYNTAX, s->line, s->col, "Too many arguments");
+    }
     for (size_t i = 0; i < s->nstrs; i++) {
-        if (!rx_memvar_lookup(ctx, s->strs[i])) {
-            rx_memvar_private(ctx, s->strs[i]);
-        }
+        bind_param(ctx, s->strs[i], fr && i < fr->nargs ? &fr->args[i] : NULL);
+    }
+    if (fr) {
+        drop_args(fr);
     }
     return R_OK;
 }
@@ -1506,7 +1652,7 @@ int rx_cmd_private_public(rx_ctx* ctx, rx_stmt* s, int pub) {
                 rx_memvar_private(ctx, s->strs[i]);
             }
         }
-        return R_OK;
+        return rx_cmd_dimension(ctx, s); /* PUBLIC a(3) */
     }
     /* ALL [LIKE|EXCEPT pattern]: apply to every visible variable */
     /* gather names from global table + current frame */
@@ -1596,42 +1742,22 @@ int rx_cmd_on(rx_ctx* ctx, rx_stmt* s) {
            the ui dispatches the key to the command (F1 opens the help DBF
            when no binding exists) */
         if (strcmp(s->clauses[i].key, "KEYLABEL") == 0 && s->clauses[i].word[0]) {
-            char up[16];
-            snprintf(up, sizeof(up), "%.15s", s->clauses[i].word);
-            for (char* c = up; *c; c++) {
-                *c = (char)toupper((unsigned char)*c);
-            }
             char cmdbuf[256];
             cmdbuf[0] = '\0';
-            int from_str = 0;
             for (size_t j = 0; j < s->nclause; j++) {
                 if (strcmp(s->clauses[j].key, "CMD") == 0) {
                     snprintf(cmdbuf, sizeof(cmdbuf), "%.*s", (int)sizeof(cmdbuf) - 1,
                              s->clauses[j].word);
-                    from_str = 0;
                 }
             }
             if (!cmdbuf[0] && s->nstrs > 0) {
                 /* ON KEY LABEL k DO proc: store as a DO command */
                 snprintf(cmdbuf, sizeof(cmdbuf), "DO %s", s->strs[0]);
-                from_str = 1;
             }
-            (void)from_str;
-            size_t k;
-            for (k = 0; k < ctx->non_key; k++) {
-                if (strcmp(ctx->on_key_name[k], up) == 0) {
-                    break;
-                }
+            int rc = rx_on_key_set(ctx, s->clauses[i].word, cmdbuf);
+            if (rc != R_OK) {
+                return rx_raise(ctx, rc, s->line, s->col, "Too many ON KEY LABEL keys");
             }
-            if (k == ctx->non_key) {
-                if (ctx->non_key >= 24) {
-                    break;
-                }
-                ctx->non_key++;
-            }
-            snprintf(ctx->on_key_name[k], sizeof(ctx->on_key_name[k]), "%s", up);
-            snprintf(ctx->on_key_cmd[k], sizeof(ctx->on_key_cmd[k]), "%.*s",
-                     (int)sizeof(ctx->on_key_cmd[k]) - 1, cmdbuf);
         }
     }
     return R_OK;
@@ -1673,6 +1799,7 @@ int rx_cmd_wait(rx_ctx* ctx, rx_stmt* s) {
 }
 
 int rx_cmd_input(rx_ctx* ctx, rx_stmt* s, int eval) {
+    rx_out_finish(ctx);
     if (s->nstrs > 0) {
         rx_out(ctx, s->strs[0], strlen(s->strs[0]));
     } else if (s->nexpr > 0) {
@@ -1705,7 +1832,7 @@ int rx_cmd_input(rx_ctx* ctx, rx_stmt* s, int eval) {
         rx_rval_undef(&v);
         r_err err;
         memset(&err, 0, sizeof(err));
-        char* expanded = rx_macro_expand(ctx, line, &err);
+        char* expanded = rx_macro_expand(ctx, line, ST_EMPTY, &err);
         int rc;
         if (!expanded) {
             return rx_raise(ctx, err.code, s->line, s->col, "%s", err.msg);
@@ -1741,7 +1868,7 @@ int rx_cmd_input(rx_ctx* ctx, rx_stmt* s, int eval) {
     rx_rval_undef(&v);
     v.t = RX_T_C;
     v.u.c.n = l;
-    v.u.c.utf8 = rx_strdup(line);
+    v.u.c.utf8 = rx_memdup0(line, l);
     int rc = rx_memvar_set(ctx, s->target, &v);
     rx_rval_free(&v);
     return rc;
@@ -1750,122 +1877,31 @@ int rx_cmd_input(rx_ctx* ctx, rx_stmt* s, int eval) {
 int rx_cmd_dimension(rx_ctx* ctx, rx_stmt* s) {
     for (size_t k = 0; k < s->nkids; k++) {
         rx_stmt* kid = s->kids[k];
-        size_t d1 = 1, d2 = 0;
-        if (kid->nexpr >= 1) {
+        size_t dim[2] = {1, 0};
+        for (size_t i = 0; i < kid->nexpr && i < 2; i++) {
             rval v;
             rx_rval_undef(&v);
-            int rc = rx_eval(ctx, kid->exprs[0], &v, &ctx->err);
+            int rc = rx_eval(ctx, kid->exprs[i], &v, &ctx->err);
             if (rc != R_OK) {
                 return rc;
             }
             double d = 0;
-            rv_to_num(&v, &d);
+            int ok = rv_to_num(&v, &d);
             rx_rval_free(&v);
-            d1 = (size_t)(d < 0 ? 0 : d);
-        }
-        if (kid->nexpr >= 2) {
-            rval v;
-            rx_rval_undef(&v);
-            int rc = rx_eval(ctx, kid->exprs[1], &v, &ctx->err);
-            if (rc != R_OK) {
-                return rc;
+            if (!ok) {
+                return rx_raise(ctx, R_ERR_TYPE, s->line, s->col, "Array size must be numeric");
             }
-            double d = 0;
-            rv_to_num(&v, &d);
-            rx_rval_free(&v);
-            d2 = (size_t)(d < 0 ? 0 : d);
+            if (d < 1 || d > RX_ARRAY_MAX) {
+                return rx_raise(ctx, R_ERR_RANGE, s->line, s->col, "Invalid array size");
+            }
+            dim[i] = (size_t)d;
         }
-        rx_array_def(ctx, kid->target, d1, d2);
+        if (dim[0] * (dim[1] ? dim[1] : 1) > RX_ARRAY_MAX) {
+            return rx_raise(ctx, R_ERR_RANGE, s->line, s->col, "Invalid array size");
+        }
+        rx_array_def(ctx, kid->target, dim[0], dim[1]);
     }
     return R_OK;
-}
-
-/* ---- macro expansion (&var, §7.2, depth <= 16) ---- */
-
-static char* expand_rec(rx_ctx* ctx, const char* src, int depth, r_err* err) {
-    if (depth > 16) {
-        err->code = R_ERR_MACRO_DEPTH;
-        snprintf(err->msg, sizeof(err->msg), "Macro expansion depth limit (16)");
-        return NULL;
-    }
-    strbuf out;
-    sb_init(&out);
-    int substituted = 0;
-    size_t i = 0, n = strlen(src);
-    while (i < n) {
-        char c = src[i];
-        if (c == '"' || c == '\'') {
-            /* string literal: copy verbatim, honoring doubled-quote escapes */
-            char q = c;
-            sb_putc(&out, c);
-            i++;
-            while (i < n) {
-                sb_putc(&out, src[i]);
-                if (src[i] == q) {
-                    if (i + 1 < n && src[i + 1] == q) {
-                        sb_putc(&out, src[i + 1]);
-                        i += 2;
-                        continue;
-                    }
-                    i++;
-                    break;
-                }
-                i++;
-            }
-            continue;
-        }
-        if (c == '&' && i + 1 < n && src[i + 1] == '&') {
-            /* && comment: copy the rest of the line verbatim */
-            while (i < n) {
-                sb_putc(&out, src[i++]);
-            }
-            break;
-        }
-        if (c == '&' && i + 1 < n && (isalpha((unsigned char)src[i + 1]) || src[i + 1] == '_')) {
-            size_t j = i + 1;
-            while (j < n && (isalnum((unsigned char)src[j]) || src[j] == '_' || src[j] == '.')) {
-                j++;
-            }
-            char name[128];
-            size_t nl = j - (i + 1);
-            if (nl >= sizeof(name)) {
-                nl = sizeof(name) - 1;
-            }
-            memcpy(name, src + i + 1, nl);
-            name[nl] = '\0';
-            rx_memvar* mv = rx_memvar_lookup(ctx, name);
-            if (!mv || mv->is_array || mv->val.t != RX_T_C || !mv->val.u.c.utf8) {
-                err->code = R_ERR_VAR;
-                snprintf(err->msg, sizeof(err->msg), "Variable not found: %s", name);
-                sb_free(&out);
-                return NULL;
-            }
-            sb_puts(&out, mv->val.u.c.utf8);
-            substituted = 1;
-            i = j;
-            continue;
-        }
-        sb_putc(&out, c);
-        i++;
-    }
-    if (!out.buf) {
-        sb_putc(&out, '\0');
-        out.len = 0;
-    }
-    if (substituted) {
-        char* again = expand_rec(ctx, out.buf, depth + 1, err);
-        if (!again) {
-            sb_free(&out);
-            return NULL;
-        }
-        sb_free(&out);
-        return again;
-    }
-    return out.buf;
-}
-
-char* rx_macro_expand(rx_ctx* ctx, const char* src, r_err* err) {
-    return expand_rec(ctx, src, 0, err);
 }
 
 /* ---- .prg file runner with .RXP cache (rxp.c) ---- */
@@ -2264,13 +2300,13 @@ static int exec_one(rx_ctx* ctx, rx_stmt* s) {
     return rc;
 }
 
-/* M5 runtime macro expansion (§7.2): a statement whose raw source span
-   contains '&' is re-expanded, re-lexed and re-parsed at execution time, so
+/* M5 runtime macro expansion (§7.2): a statement whose source holds a macro
+   is expanded, re-lexed and re-parsed at execution time, so
    &var sees the memvar state at that moment (FoxPro semantics). */
 static int exec_expanded(rx_ctx* ctx, rx_stmt* s) {
     r_err err;
     memset(&err, 0, sizeof(err));
-    char* ex = rx_macro_expand(ctx, s->raw, &err);
+    char* ex = rx_macro_expand(ctx, s->raw, (int)s->kind, &err);
     if (!ex) {
         ctx->err.code = err.code;
         snprintf(ctx->err.msg, sizeof(ctx->err.msg), "%s", err.msg);
@@ -2284,6 +2320,9 @@ static int exec_expanded(rx_ctx* ctx, rx_stmt* s) {
     if (rc == R_OK) {
         rx_stmt* st;
         size_t ns;
+        for (size_t i = 0; i < ntok; i++) {
+            toks[i].line += s->line - 1; /* errors name the line in the file */
+        }
         rc = rx_parse_src(toks, ntok, ex, &st, &ns, &err);
         if (rc == R_OK) {
             rx_stmt** list = malloc((ns ? ns : 1) * sizeof(rx_stmt*));
@@ -2305,11 +2344,11 @@ static int exec_expanded(rx_ctx* ctx, rx_stmt* s) {
     free(ex);
     if (rc != R_OK) {
         if (err.line > 0) {
-            ctx->err.line = s->line + err.line - 1;
+            ctx->err.line = err.line;
             ctx->err.col = err.col;
-        } else {
+        } else if (ctx->err.line == s->line || ctx->err.line == 0) {
             ctx->err.line = s->line;
-            ctx->err.col = s->col;
+            ctx->err.col = s->col; /* a column in the expanded text means nothing */
         }
         if (err.code) {
             ctx->err.code = err.code;
@@ -2321,6 +2360,25 @@ static int exec_expanded(rx_ctx* ctx, rx_stmt* s) {
     return rc;
 }
 
+/* commands that hold locks while they evaluate expressions: statements of
+   a UDF called from them must not end the command early */
+static int is_write_command(int kind) {
+    switch (kind) {
+    case ST_APPEND:
+    case ST_REPLACE:
+    case ST_DELETE:
+    case ST_RECALL:
+    case ST_PACK:
+    case ST_ZAP:
+    case ST_INDEX:
+    case ST_REINDEX:
+    case ST_GATHER:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int exec_list(rx_ctx* ctx, rx_stmt** list, size_t n) {
     size_t retries = 0;
     for (size_t i = 0; i < n; i++) {
@@ -2330,10 +2388,19 @@ static int exec_list(rx_ctx* ctx, rx_stmt** list, size_t n) {
         }
         rx_stmt* s = list[i];
         int rc;
-        if (s->raw && s->kind != ST_TEXT && strchr(s->raw, '&')) {
+        if (s->raw && s->kind != ST_TEXT) { /* it holds a macro */
             rc = exec_expanded(ctx, s);
         } else {
+            int writes = is_write_command((int)s->kind);
+            ctx->in_write += writes;
             rc = exec_one(ctx, s);
+            ctx->in_write -= writes;
+        }
+        if (!ctx->in_write) {
+            int frc = rx_command_finish(ctx);
+            if (rc == R_OK && frc != R_OK) {
+                rc = rx_raise(ctx, frc, s->line, s->col, "Cannot update the index files");
+            }
         }
         if (rc != R_OK) {
             /* M5 ON ERROR dispatch (§7.4): run the handler, then resume after
