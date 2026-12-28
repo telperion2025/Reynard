@@ -31,8 +31,9 @@ the current milestone (M3). Every implemented bullet has at least one
 | Logical | L | `T` / `F` / `?` (unset) |
 | Memo | M | memo text |
 
-`? e1, e2` prints expressions separated by one space, then a newline;
-`??` omits the newline.
+`? e1, e2` starts a new line and prints the expressions separated by one
+space. `??` goes on where the last `?` or `??` ended. Any other output starts on
+a line of its own.
 
 ## 3. Operators and precedence (spec §7.3)
 
@@ -85,7 +86,7 @@ Status legend: ✅ implemented (milestone noted), 🚧 partial, ⏳ planned (mil
 | `SET <option> ON\|OFF\|TO v` | 🚧 implemented: TALK, HEADINGS, EXACT, FIXED, CENTURY, DELETED, ESCAPE, CONSOLE, SAFETY, CLOCK, MOUSE, DECIMALS, DEFAULT, PATH, DATE, EXCLUSIVE, MULTILOCKS, REPROCESS, FILTER; all other Appendix B options parse and are accepted (semantics at their milestone) |
 | `SET RELATION TO [e INTO alias [, ...]] [ADDITIVE]` / `SET RELATION OFF INTO alias` / `SET SKIP TO [alias [, ...]]` | ✅ M4 (§8.1: driver work area repositions INTO targets on GO/SKIP/LOCATE; without an index the key is numeric = record number; SET SKIP TO holds targets on SKIP; M6 adds index-keyed seeks) |
 | `? / ??` | ✅ |
-| `var = expr`, `STORE expr TO v1, v2` | ✅ |
+| `var = expr`, `STORE expr TO v1, v2` | ✅ variables may have the names of commands (`total = 5`); an array gets the value in every element |
 | `QUIT` | ✅ |
 | `CLEAR [ALL]` | ✅ (no-op at M1) |
 
@@ -97,7 +98,9 @@ EXIT (leave the innermost loop), RETURN [expr], RETRY (inside ON ERROR),
 CANCEL, DO name [WITH args], PROCEDURE/FUNCTION ... ENDPROC/ENDFUNC
 (order-independent, recursive UDFs), PARAMETERS/LPARAMETERS (by value),
 PUBLIC/PRIVATE [ALL LIKE/EXCEPT], RELEASE [ALL [LIKE/EXCEPT]|MEMVAR],
-DIMENSION/DECLARE arrays a[i,j] + AELEMENT/ASUBSCRIPT/ACOPY/ADEL/AINS/
+DIMENSION/DECLARE/PUBLIC arrays, a(i,j) or a[i,j], or a(n) for the nth
+element (a built-in function of the same name comes first in round brackets;
+a new element is .F., a second DIMENSION keeps the old ones), AELEMENT/ASUBSCRIPT/ACOPY/ADEL/AINS/
 ASCAN/ASORT/AFIELDS/ADIR/ALEN, & macro (execution-time expansion, depth 16),
 ON ERROR DO + ERROR()/MESSAGE(), TEXT...ENDTEXT, INPUT, ACCEPT, WAIT
 (non-blocking in -t), .RXP compiled cache (byte-reproducible, sha256-keyed).

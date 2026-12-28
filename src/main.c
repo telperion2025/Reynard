@@ -296,6 +296,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    rx_out_finish(&ctx);
     if (ctx.err.code == R_ERR_LOCK_CONFLICT || ctx.err.code == R_ERR_FILE_IN_USE) {
         rc = 3;
     } else if (rc == 0 && ctx.err.code != R_OK && !ctx.quit) {

@@ -171,6 +171,48 @@ static int skip_not(parser* p) {
 static int parse_expr(parser* p, rx_expr** out);
 static int parse_browse(parser* p, rx_stmt* s);
 
+/* name(a, b) or name[a, b]; ntok: how many tokens the name has */
+static int parse_call(parser* p, ex_kind kind, const char* name, size_t ntok, rx_expr** out) {
+    rx_expr* e = ex_new(p, kind);
+    if (kind == EX_FUNC) {
+        e->fid = -1;
+    }
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    rx_strtoupper(e->name);
+    while (ntok--) {
+        pk_adv(p);
+    }
+    int close = pk_op(p, OP_LP) ? OP_RP : OP_RB;
+    pk_adv(p); /* the bracket */
+    if (kind != EX_FUNC || !pk_op(p, close)) {
+        for (;;) {
+            rx_expr* a = NULL;
+            int rc = parse_expr(p, &a);
+            if (rc != R_OK) {
+                rx_expr_free(e);
+                return rc;
+            }
+            rx_expr** na = realloc(e->args, (e->nargs + 1) * sizeof(rx_expr*));
+            if (!na) {
+                RX_FATAL("out of memory");
+            }
+            e->args = na;
+            e->args[e->nargs++] = a;
+            if (!pk_op(p, OP_COMMA)) {
+                break;
+            }
+            pk_adv(p);
+        }
+    }
+    int rc = pk_expect_op(p, close, close == OP_RP ? "Missing )" : "Missing ]");
+    if (rc != R_OK) {
+        rx_expr_free(e);
+        return rc;
+    }
+    *out = e;
+    return R_OK;
+}
+
 static int parse_primary(parser* p, rx_expr** out) {
     rx_tok* t = pk_cur(p);
     if (t->kind == TK_NUM) {
@@ -201,6 +243,9 @@ static int parse_primary(parser* p, rx_expr** out) {
         /* m.var */
         if ((rx_strcasecmp(t->text, "M") == 0) && pk_op_ahead_is(p, 1, OP_DOT) &&
             pk_ahead(p, 2)->kind == TK_WORD) {
+            if (pk_op_ahead_is(p, 3, OP_LP) || pk_op_ahead_is(p, 3, OP_LB)) {
+                return parse_call(p, EX_ARRAY, pk_ahead(p, 2)->text, 3, out); /* m.a(1) */
+            }
             rx_expr* e = ex_new(p, EX_VAR);
             snprintf(e->name, sizeof(e->name), "M.%s", pk_ahead(p, 2)->text);
             for (char* s = e->name; *s; s++) {
@@ -227,82 +272,14 @@ static int parse_primary(parser* p, rx_expr** out) {
         }
         /* function call: name resolved at runtime (spec §7.3: TYPE()/
            EVALUATE()/& are runtime lookups; short-circuit .AND./.OR. must
-           never evaluate the skipped side, spec §7.6) */
+           never evaluate the skipped side, spec §7.6). An array element in
+           round brackets looks the same; the VM tells them apart. */
         if (pk_op_ahead_is(p, 1, OP_LP)) {
-            {
-                rx_expr* e = ex_new(p, EX_FUNC);
-                e->fid = -1;
-                snprintf(e->name, sizeof(e->name), "%s", t->text);
-                for (char* c = e->name; *c; c++) {
-                    *c = (char)toupper((unsigned char)*c);
-                }
-                pk_adv(p); /* word */
-                pk_adv(p); /* ( */
-                if (!pk_op(p, OP_RP)) {
-                    for (;;) {
-                        rx_expr* a = NULL;
-                        int rc = parse_expr(p, &a);
-                        if (rc != R_OK) {
-                            rx_expr_free(e);
-                            return rc;
-                        }
-                        rx_expr** na = realloc(e->args, (e->nargs + 1) * sizeof(rx_expr*));
-                        if (!na) {
-                            RX_FATAL("out of memory");
-                        }
-                        e->args = na;
-                        e->args[e->nargs++] = a;
-                        if (pk_op(p, OP_COMMA)) {
-                            pk_adv(p);
-                            continue;
-                        }
-                        break;
-                    }
-                }
-                int rc = pk_expect_op(p, OP_RP, "Missing )");
-                if (rc != R_OK) {
-                    rx_expr_free(e);
-                    return rc;
-                }
-                *out = e;
-                return R_OK;
-            }
+            return parse_call(p, EX_FUNC, t->text, 1, out);
         }
         /* array subscript */
         if (pk_op_ahead_is(p, 1, OP_LB)) {
-            rx_expr* e = ex_new(p, EX_ARRAY);
-            snprintf(e->name, sizeof(e->name), "%s", t->text);
-            for (char* s = e->name; *s; s++) {
-                *s = (char)toupper((unsigned char)*s);
-            }
-            pk_adv(p);
-            pk_adv(p);
-            for (;;) {
-                rx_expr* a = NULL;
-                int rc = parse_expr(p, &a);
-                if (rc != R_OK) {
-                    rx_expr_free(e);
-                    return rc;
-                }
-                rx_expr** na = realloc(e->args, (e->nargs + 1) * sizeof(rx_expr*));
-                if (!na) {
-                    RX_FATAL("out of memory");
-                }
-                e->args = na;
-                e->args[e->nargs++] = a;
-                if (pk_op(p, OP_COMMA)) {
-                    pk_adv(p);
-                    continue;
-                }
-                break;
-            }
-            int rc = pk_expect_op(p, OP_RB, "Missing ]");
-            if (rc != R_OK) {
-                rx_expr_free(e);
-                return rc;
-            }
-            *out = e;
-            return R_OK;
+            return parse_call(p, EX_ARRAY, t->text, 1, out);
         }
         /* bare identifier: memvar or field */
         rx_expr* e = ex_new(p, EX_VAR);
@@ -1756,6 +1733,141 @@ static int parse_sayget(parser* p, rx_stmt* s) {
     return R_OK;
 }
 
+/* how many tokens the variable name at the cursor has: 1, or 3 for m.name */
+static size_t name_tokens(parser* p) {
+    if (pk_op_ahead_is(p, 1, OP_DOT) && pk_ahead(p, 2)->kind == TK_WORD &&
+        !pk_op_ahead_is(p, 3, OP_DOT)) {
+        return 3;
+    }
+    return 1;
+}
+
+/* the variable name at the cursor into t->target, in upper case */
+static void parse_target(parser* p, rx_stmt* t) {
+    size_t n = name_tokens(p);
+    if (n == 3) {
+        snprintf(t->target, sizeof(t->target), "%s.%s", pk_cur(p)->text, pk_ahead(p, 2)->text);
+    } else {
+        snprintf(t->target, sizeof(t->target), "%s", pk_cur(p)->text);
+    }
+    rx_strtoupper(t->target);
+    while (n--) {
+        pk_adv(p);
+    }
+}
+
+/* is there an array element at the cursor: name[i] or name(i, j)? */
+static int at_element(parser* p) {
+    size_t n = name_tokens(p);
+    return pk_cur(p)->kind == TK_WORD &&
+           (pk_op_ahead_is(p, n, OP_LB) || pk_op_ahead_is(p, n, OP_LP));
+}
+
+/* the array element at the cursor into t: name and subscripts */
+static int parse_element(parser* p, rx_stmt* t) {
+    parse_target(p, t);
+    int round = pk_op(p, OP_LP);
+    pk_adv(p);
+    for (;;) {
+        rx_expr* e = NULL;
+        int rc = parse_expr(p, &e);
+        if (rc != R_OK) {
+            return rc;
+        }
+        st_add_expr(t, e);
+        t->nidx++;
+        if (!pk_op(p, OP_COMMA)) {
+            break;
+        }
+        pk_adv(p);
+    }
+    if (t->nidx > 2) {
+        return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "An array has one or two subscripts");
+    }
+    return pk_expect_op(p, round ? OP_RP : OP_RB, round ? "Missing )" : "Missing ]");
+}
+
+/* the array element at the cursor as a statement of its own below s */
+static int parse_element_kid(parser* p, rx_stmt* s, st_kind kind) {
+    rx_stmt* kid = calloc(1, sizeof(rx_stmt));
+    if (!kid) {
+        RX_FATAL("out of memory");
+    }
+    kid->kind = kind;
+    kid->line = pk_cur(p)->line;
+    kid->col = pk_cur(p)->col;
+    int rc = parse_element(p, kid);
+    if (rc != R_OK) {
+        rx_stmt_free(kid);
+        free(kid);
+        return rc;
+    }
+    st_add_kid(s, kid);
+    return R_OK;
+}
+
+/* does the line assign to a variable or an array element? Variables may have
+   the names of commands: total = 5, count(i) = 0. */
+static int at_assignment(parser* p) {
+    if (pk_cur(p)->kind != TK_WORD) {
+        return 0;
+    }
+    size_t n = name_tokens(p);
+    if (pk_op_ahead_is(p, n, OP_EQ)) {
+        return 1;
+    }
+    if (!at_element(p)) {
+        return 0;
+    }
+    /* an expression can follow these, and start with a bracket: IF (a) = b */
+    static const char* const with_expr[] = {"IF",   "CASE", "ELSEIF", "RETURN", "SEEK",
+                                            "FIND", "SKIP", "STORE",  "GO",     "GOTO",
+                                            "WAIT", "LIST", "RETU",   "STOR",   "DISPLAY"};
+    for (size_t i = 0; i < sizeof(with_expr) / sizeof(with_expr[0]); i++) {
+        if (pk_word_is(p, with_expr[i])) {
+            return 0;
+        }
+    }
+    int depth = 0;
+    for (size_t i = n;; i++) {
+        tk_kind k = pk_ahead(p, i)->kind;
+        if (k == TK_NEWLINE || k == TK_EOF) {
+            return 0;
+        }
+        depth += pk_op_ahead_is(p, i, OP_LB) || pk_op_ahead_is(p, i, OP_LP);
+        depth -= pk_op_ahead_is(p, i, OP_RB) || pk_op_ahead_is(p, i, OP_RP);
+        if (depth == 0) {
+            return pk_op_ahead_is(p, i + 1, OP_EQ);
+        }
+    }
+}
+
+static int parse_assignment(parser* p, rx_stmt* s) {
+    s->kind = ST_ASSIGN;
+    int rc = R_OK;
+    if (at_element(p)) {
+        rc = parse_element(p, s);
+    } else {
+        parse_target(p, s);
+    }
+    if (rc == R_OK) {
+        rc = pk_expect_op(p, OP_EQ, "Expected =");
+    }
+    if (rc != R_OK) {
+        return rc;
+    }
+    rx_expr* v = NULL;
+    rc = parse_expr(p, &v);
+    if (rc != R_OK) {
+        return rc;
+    }
+    st_add_expr(s, v);
+    if (!end_of_line(p)) {
+        return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error");
+    }
+    return stmt_finish(p, s);
+}
+
 static int parse_stmt_into(parser* p, rx_stmt* s) {
     s->line = pk_cur(p)->line;
     s->col = pk_cur(p)->col;
@@ -1770,30 +1882,33 @@ static int parse_stmt_into(parser* p, rx_stmt* s) {
         return stmt_finish(p, s);
     }
 
+    int assigns = at_assignment(p);
     /* M5 block openers (recursive) */
-    if (pk_word_is(p, "IF")) {
-        return parse_if(p, s);
-    }
-    if (pk_word_is(p, "DO")) {
-        rx_tok* a = pk_ahead(p, 1);
-        if (a->kind == TK_WORD && rx_strcasecmp(a->text, "WHILE") == 0) {
-            return parse_while(p, s);
+    if (!assigns) {
+        if (pk_word_is(p, "IF")) {
+            return parse_if(p, s);
         }
-        if (a->kind == TK_WORD && rx_strcasecmp(a->text, "CASE") == 0) {
-            return parse_case(p, s);
+        if (pk_word_is(p, "DO")) {
+            rx_tok* a = pk_ahead(p, 1);
+            if (a->kind == TK_WORD && rx_strcasecmp(a->text, "WHILE") == 0) {
+                return parse_while(p, s);
+            }
+            if (a->kind == TK_WORD && rx_strcasecmp(a->text, "CASE") == 0) {
+                return parse_case(p, s);
+            }
         }
-    }
-    if (pk_word_is(p, "FOR")) {
-        return parse_for(p, s);
-    }
-    if (pk_word_is(p, "SCAN")) {
-        return parse_scan(p, s);
-    }
-    if (pk_word_is(p, "PROCEDURE") || pk_word_is(p, "FUNCTION")) {
-        return parse_proc(p, s);
-    }
-    if (pk_word_is(p, "TEXT")) {
-        return parse_text(p, s);
+        if (pk_word_is(p, "FOR")) {
+            return parse_for(p, s);
+        }
+        if (pk_word_is(p, "SCAN")) {
+            return parse_scan(p, s);
+        }
+        if (pk_word_is(p, "PROCEDURE") || pk_word_is(p, "FUNCTION")) {
+            return parse_proc(p, s);
+        }
+        if (pk_word_is(p, "TEXT")) {
+            return parse_text(p, s);
+        }
     }
 
     /* any other statement with a macro in it: what it says is only known once
@@ -1810,6 +1925,10 @@ static int parse_stmt_into(parser* p, rx_stmt* s) {
         return stmt_finish(p, s);
     }
     p->pos = mpos;
+
+    if (assigns) {
+        return parse_assignment(p, s);
+    }
 
     /* M7 §9.2: @ SAY/GET statement */
     if (pk_op(p, OP_AT)) {
@@ -2112,8 +2231,15 @@ static int parse_stmt_into(parser* p, rx_stmt* s) {
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected variable");
                     }
-                    st_add_str(s, pk_cur(p)->text);
-                    pk_adv(p);
+                    if (at_element(p)) {
+                        rc = parse_element_kid(p, s, ST_ASSIGN);
+                        if (rc != R_OK) {
+                            return rc;
+                        }
+                    } else {
+                        st_add_str(s, pk_cur(p)->text);
+                        pk_adv(p);
+                    }
                     if (pk_op(p, OP_COMMA)) {
                         pk_adv(p);
                         continue;
@@ -3346,13 +3472,23 @@ static int parse_stmt_into(parser* p, rx_stmt* s) {
                         }
                     }
                 } else {
+                    if (pk_word_is(p, "ARRAY") && pk_ahead(p, 1)->kind == TK_WORD) {
+                        pk_adv(p); /* PUBLIC ARRAY a(3) */
+                    }
                     for (;;) {
                         if (pk_cur(p)->kind != TK_WORD) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected variable name");
                         }
                         st_add_str(s, pk_cur(p)->text);
-                        pk_adv(p);
+                        if (kind == ST_PUBLIC && at_element(p)) {
+                            rc = parse_element_kid(p, s, ST_DIMENSION);
+                            if (rc != R_OK) {
+                                return rc;
+                            }
+                        } else {
+                            pk_adv(p);
+                        }
                         if (pk_op(p, OP_COMMA)) {
                             pk_adv(p);
                             continue;
@@ -3581,56 +3717,23 @@ static int parse_stmt_into(parser* p, rx_stmt* s) {
                 break;
             }
             case ST_DIMENSION:
-                /* DIMENSION a[d1,d2], b[d1], ... — one kid stmt per array */
+                /* DIMENSION a(d1, d2), b[d1], ... — one kid stmt per array */
                 for (;;) {
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected array name");
                     }
-                    rx_stmt* kid = calloc(1, sizeof(rx_stmt));
-                    if (!kid) {
-                        RX_FATAL("out of memory");
+                    if (!at_element(p)) {
+                        return pk_fail(p, pk_ahead(p, 1)->line, pk_ahead(p, 1)->col,
+                                       "Expected ( or [ after array name");
                     }
-                    kid->kind = ST_DIMENSION;
-                    snprintf(kid->target, sizeof(kid->target), "%s", pk_cur(p)->text);
-                    for (char* c = kid->target; *c; c++) {
-                        *c = (char)toupper((unsigned char)*c);
+                    rc = parse_element_kid(p, s, ST_DIMENSION);
+                    if (rc != R_OK) {
+                        return rc;
                     }
-                    pk_adv(p);
-                    if (!pk_op(p, OP_LB)) {
-                        rx_stmt_free(kid);
-                        free(kid);
-                        return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
-                                       "Expected [ after array name");
-                    }
-                    pk_adv(p);
-                    for (;;) {
-                        rx_expr* e = NULL;
-                        rc = parse_expr(p, &e);
-                        if (rc != R_OK) {
-                            rx_stmt_free(kid);
-                            free(kid);
-                            return rc;
-                        }
-                        st_add_expr(kid, e);
-                        if (pk_op(p, OP_COMMA)) {
-                            pk_adv(p);
-                            continue;
-                        }
+                    if (!pk_op(p, OP_COMMA)) {
                         break;
                     }
-                    if (!pk_op(p, OP_RB)) {
-                        rx_stmt_free(kid);
-                        free(kid);
-                        return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
-                                       "Expected ] in DIMENSION");
-                    }
                     pk_adv(p);
-                    st_add_kid(s, kid);
-                    if (pk_op(p, OP_COMMA)) {
-                        pk_adv(p);
-                        continue;
-                    }
-                    break;
                 }
                 if (!end_of_line(p)) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in DIMENSION");
@@ -3638,92 +3741,6 @@ static int parse_stmt_into(parser* p, rx_stmt* s) {
                 break;
             default:
                 break;
-            }
-            return stmt_finish(p, s);
-        }
-        /* array element assignment: WORD [i, j] = expr */
-        if (pk_cur(p)->kind == TK_WORD && pk_op_ahead_is(p, 1, OP_LB)) {
-            s->kind = ST_ASSIGN;
-            snprintf(s->target, sizeof(s->target), "%s", pk_cur(p)->text);
-            for (char* c = s->target; *c; c++) {
-                *c = (char)toupper((unsigned char)*c);
-            }
-            pk_adv(p);
-            pk_adv(p); /* [ */
-            for (;;) {
-                rx_expr* e = NULL;
-                int rc2 = parse_expr(p, &e);
-                if (rc2 != R_OK) {
-                    return rc2;
-                }
-                st_add_expr(s, e);
-                s->nidx++;
-                if (pk_op(p, OP_COMMA)) {
-                    pk_adv(p);
-                    continue;
-                }
-                break;
-            }
-            if (!pk_op(p, OP_RB)) {
-                return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
-                               "Expected ] in array assignment");
-            }
-            pk_adv(p);
-            if (!pk_op(p, OP_EQ)) {
-                return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
-                               "Expected = in array assignment");
-            }
-            pk_adv(p);
-            rx_expr* v = NULL;
-            int rc3 = parse_expr(p, &v);
-            if (rc3 != R_OK) {
-                return rc3;
-            }
-            st_add_expr(s, v);
-            if (!end_of_line(p)) {
-                return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error");
-            }
-            return stmt_finish(p, s);
-        }
-        /* assignment: WORD = expr  (or m.var = expr) */
-        if (pk_op_ahead_is(p, 1, OP_EQ)) {
-            s->kind = ST_ASSIGN;
-            snprintf(s->target, sizeof(s->target), "%s", pk_cur(p)->text);
-            for (char* c = s->target; *c; c++) {
-                *c = (char)toupper((unsigned char)*c);
-            }
-            pk_adv(p);
-            pk_adv(p);
-            rx_expr* e = NULL;
-            int rc = parse_expr(p, &e);
-            if (rc != R_OK) {
-                return rc;
-            }
-            st_add_expr(s, e);
-            if (!end_of_line(p)) {
-                return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error");
-            }
-            return stmt_finish(p, s);
-        }
-        if (pk_op_ahead_is(p, 1, OP_DOT) && pk_ahead(p, 2)->kind == TK_WORD &&
-            pk_op_ahead_is(p, 3, OP_EQ)) {
-            s->kind = ST_ASSIGN;
-            snprintf(s->target, sizeof(s->target), "%s.%s", pk_cur(p)->text, pk_ahead(p, 2)->text);
-            for (char* c = s->target; *c; c++) {
-                *c = (char)toupper((unsigned char)*c);
-            }
-            pk_adv(p);
-            pk_adv(p);
-            pk_adv(p);
-            pk_adv(p);
-            rx_expr* e = NULL;
-            int rc = parse_expr(p, &e);
-            if (rc != R_OK) {
-                return rc;
-            }
-            st_add_expr(s, e);
-            if (!end_of_line(p)) {
-                return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error");
             }
             return stmt_finish(p, s);
         }

@@ -102,10 +102,7 @@ void rx_ctx_free(rx_ctx* ctx) {
     rx_memvar_clear(ctx);
 }
 
-int rx_out(rx_ctx* ctx, const char* s, size_t n) {
-    if (!ctx->set.console) {
-        return R_OK;
-    }
+static int out_raw(rx_ctx* ctx, const char* s, size_t n) {
     if (ctx->out_fn) {
         return ctx->out_fn(ctx->out_ud, s, n);
     }
@@ -116,6 +113,28 @@ int rx_out(rx_ctx* ctx, const char* s, size_t n) {
         return R_ERR_IO_WRITE;
     }
     return R_OK;
+}
+
+int rx_out_endline(rx_ctx* ctx) {
+    if (!ctx->line_open) {
+        return R_OK;
+    }
+    ctx->line_open = 0;
+    return out_raw(ctx, "\n", 1);
+}
+
+int rx_out_finish(rx_ctx* ctx) {
+    int rc = ctx->line_open == RX_LINE_OPEN ? rx_out_endline(ctx) : R_OK;
+    ctx->line_open = 0;
+    return rc;
+}
+
+int rx_out(rx_ctx* ctx, const char* s, size_t n) {
+    if (!ctx->set.console || n == 0) {
+        return R_OK;
+    }
+    int rc = rx_out_endline(ctx);
+    return rc == R_OK ? out_raw(ctx, s, n) : rc;
 }
 
 int rx_outs(rx_ctx* ctx, const char* s) {
@@ -261,6 +280,11 @@ int rx_func_id(const char* name, r_err* err) {
         snprintf(err->msg, sizeof(err->msg), "Undefined function %s", name);
     }
     return found;
+}
+
+/* is it the whole name of a built-in function, not an abbreviation? */
+static int func_is_exact(int fid, const char* name) {
+    return fid >= 0 && rx_strcasecmp(groups[fid / 100000].defs[fid % 100000].name, name) == 0;
 }
 
 int rx_func_call(rx_ctx* ctx, int fid, size_t argc, const rval* argv, rval* out, r_err* err) {
@@ -790,6 +814,45 @@ static int bin_cmp(rx_ctx* ctx, rval* a, rval* b, int op, rval* out, r_err* err,
     return R_OK;
 }
 
+/* stack: name, 1 or 2 subscripts. Replaces them with the array element. */
+static int load_element(rx_ctx* ctx, rval* stack, int* spp, int argc, r_err* err) {
+    int at = *spp - argc - 1; /* the name */
+    if (argc < 1 || argc > 2) {
+        return vm_fail(ctx, err, R_ERR_SYNTAX, 0, 0, "An array has one or two subscripts");
+    }
+    if (at < 0 || stack[at].t != RX_T_C) {
+        return vm_fail(ctx, err, R_ERR_STACK, 0, 0, "Stack underflow");
+    }
+    size_t ix[2] = {1, 0}; /* 0: no second subscript */
+    for (int i = 0; i < argc; i++) {
+        double d = 1;
+        if (!is_numlike(&stack[at + 1 + i])) {
+            return vm_fail(ctx, err, R_ERR_TYPE, 0, 0, "Array index must be numeric");
+        }
+        rv_to_num(&stack[at + 1 + i], &d);
+        ix[i] = rx_array_index(d);
+    }
+    rval res;
+    rx_rval_undef(&res);
+    const char* name = stack[at].u.c.utf8;
+    int rc = rx_array_get(ctx, name ? name : "", ix[0], ix[1], &res);
+    if (rc == R_ERR_TYPE) {
+        return vm_fail(ctx, err, R_ERR_VAR, 0, 0, "Variable is not an array");
+    }
+    if (rc == R_ERR_RANGE) {
+        return vm_fail(ctx, err, R_ERR_RANGE, 0, 0, "Array index out of range");
+    }
+    if (rc != R_OK) {
+        return rc;
+    }
+    for (int i = at; i < *spp; i++) {
+        rx_rval_free(&stack[i]);
+    }
+    stack[at] = res;
+    *spp = at + 1;
+    return R_OK;
+}
+
 int rx_vm_run(rx_ctx* ctx, const rx_code* code, rval* out, r_err* err) {
     rval stack[VM_STACK];
     int sp = 0;
@@ -1065,6 +1128,16 @@ int rx_vm_run(rx_ctx* ctx, const rx_code* code, rval* out, r_err* err) {
             r_err ferr;
             memset(&ferr, 0, sizeof(ferr));
             int fid = rx_func_id(fname ? fname : "", &ferr);
+            if (argc >= 1 && argc <= 2 && !func_is_exact(fid, fname ? fname : "")) {
+                rx_memvar* mv = rx_memvar_find(ctx, fname ? fname : "");
+                if (mv && mv->is_array) { /* a(1) is the same as a[1] */
+                    rc = load_element(ctx, stack, &sp, (int)argc, err);
+                    if (rc != R_OK) {
+                        goto done;
+                    }
+                    break;
+                }
+            }
             rval res;
             rx_rval_undef(&res);
             if (fid < 0) {
@@ -1097,49 +1170,12 @@ int rx_vm_run(rx_ctx* ctx, const rx_code* code, rval* out, r_err* err) {
             stack[sp++] = res;
             break;
         }
-        case BOP_ARRAY_LOAD: {
-            /* stack: name(str), idx1, ..., idxN ; arg = N (1 or 2) */
-            uint32_t argc = arg;
-            if (sp < (int)argc + 1 || stack[sp - (int)argc - 1].t != RX_T_C) {
-                rc = vm_fail(ctx, err, R_ERR_STACK, 0, 0, "Stack underflow");
-                goto done;
-            }
-            const char* name = stack[sp - (int)argc - 1].u.c.utf8;
-            double di = 1, dj = 1;
-            if (argc >= 1) {
-                if (!is_numlike(&stack[sp - argc])) {
-                    rc = vm_fail(ctx, err, R_ERR_TYPE, 0, 0, "Array index must be numeric");
-                    goto done;
-                }
-                rv_to_num(&stack[sp - argc], &di);
-            }
-            if (argc >= 2) {
-                if (!is_numlike(&stack[sp - argc + 1])) {
-                    rc = vm_fail(ctx, err, R_ERR_TYPE, 0, 0, "Array index must be numeric");
-                    goto done;
-                }
-                rv_to_num(&stack[sp - argc + 1], &dj);
-            }
-            rval res;
-            rx_rval_undef(&res);
-            rc = rx_array_get(ctx, name ? name : "", (size_t)(di < 1 ? 1 : di),
-                              (size_t)(dj < 1 ? 1 : dj), &res);
+        case BOP_ARRAY_LOAD:
+            rc = load_element(ctx, stack, &sp, (int)arg, err);
             if (rc != R_OK) {
-                if (rc == R_ERR_TYPE) {
-                    rc = vm_fail(ctx, err, R_ERR_VAR, 0, 0, "Variable is not an array");
-                } else if (rc == R_ERR_RANGE) {
-                    rc = vm_fail(ctx, err, R_ERR_RANGE, 0, 0, "Array index out of range");
-                }
                 goto done;
             }
-            rx_rval_free(&stack[sp - (int)argc - 1]);
-            for (uint32_t i = 0; i < argc; i++) {
-                rx_rval_free(&stack[sp - argc + i]);
-            }
-            sp -= (int)argc + 1;
-            stack[sp++] = res;
             break;
-        }
         default:
             rc = vm_fail(ctx, err, R_ERR_SYNTAX, 0, 0, "Bad bytecode");
             goto done;
@@ -1616,7 +1652,7 @@ int rx_cmd_private_public(rx_ctx* ctx, rx_stmt* s, int pub) {
                 rx_memvar_private(ctx, s->strs[i]);
             }
         }
-        return R_OK;
+        return rx_cmd_dimension(ctx, s); /* PUBLIC a(3) */
     }
     /* ALL [LIKE|EXCEPT pattern]: apply to every visible variable */
     /* gather names from global table + current frame */
@@ -1763,6 +1799,7 @@ int rx_cmd_wait(rx_ctx* ctx, rx_stmt* s) {
 }
 
 int rx_cmd_input(rx_ctx* ctx, rx_stmt* s, int eval) {
+    rx_out_finish(ctx);
     if (s->nstrs > 0) {
         rx_out(ctx, s->strs[0], strlen(s->strs[0]));
     } else if (s->nexpr > 0) {
@@ -1840,32 +1877,29 @@ int rx_cmd_input(rx_ctx* ctx, rx_stmt* s, int eval) {
 int rx_cmd_dimension(rx_ctx* ctx, rx_stmt* s) {
     for (size_t k = 0; k < s->nkids; k++) {
         rx_stmt* kid = s->kids[k];
-        size_t d1 = 1, d2 = 0;
-        if (kid->nexpr >= 1) {
+        size_t dim[2] = {1, 0};
+        for (size_t i = 0; i < kid->nexpr && i < 2; i++) {
             rval v;
             rx_rval_undef(&v);
-            int rc = rx_eval(ctx, kid->exprs[0], &v, &ctx->err);
+            int rc = rx_eval(ctx, kid->exprs[i], &v, &ctx->err);
             if (rc != R_OK) {
                 return rc;
             }
             double d = 0;
-            rv_to_num(&v, &d);
+            int ok = rv_to_num(&v, &d);
             rx_rval_free(&v);
-            d1 = (size_t)(d < 0 ? 0 : d);
-        }
-        if (kid->nexpr >= 2) {
-            rval v;
-            rx_rval_undef(&v);
-            int rc = rx_eval(ctx, kid->exprs[1], &v, &ctx->err);
-            if (rc != R_OK) {
-                return rc;
+            if (!ok) {
+                return rx_raise(ctx, R_ERR_TYPE, s->line, s->col, "Array size must be numeric");
             }
-            double d = 0;
-            rv_to_num(&v, &d);
-            rx_rval_free(&v);
-            d2 = (size_t)(d < 0 ? 0 : d);
+            if (d < 1 || d > RX_ARRAY_MAX) {
+                return rx_raise(ctx, R_ERR_RANGE, s->line, s->col, "Invalid array size");
+            }
+            dim[i] = (size_t)d;
         }
-        rx_array_def(ctx, kid->target, d1, d2);
+        if (dim[0] * (dim[1] ? dim[1] : 1) > RX_ARRAY_MAX) {
+            return rx_raise(ctx, R_ERR_RANGE, s->line, s->col, "Invalid array size");
+        }
+        rx_array_def(ctx, kid->target, dim[0], dim[1]);
     }
     return R_OK;
 }

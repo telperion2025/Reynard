@@ -50,6 +50,11 @@ Reynard is pre-1.0, versions are milestone tags M0..M10 then v1.0.0.
 - & macros work in loops and block headers; `;` continues a line anywhere.
 - REPLACE takes its scope, FOR and WHILE after the fields too; SCATTER TO and
   GATHER FROM take an array name; SCATTER MEMVAR MEMO.
+- Arrays can be written with round brackets: DIMENSION a(3), a(2) = 5, ? a(2);
+  STORE and PUBLIC take them too. New elements are .F., a = 0 fills an array,
+  a second DIMENSION keeps the elements, and a subscript of 0 is an error.
+- ?? continues the line that ? started: ? now ends the line before, not its own.
+- Variables may have the names of commands: total = 5, count = 0.
 - Text with zero bytes (printer codes) kept in a variable was copied wrongly
   and showed other memory.
 - A syntax error in an operand no longer crashes the parser.
@@ -66,7 +71,7 @@ Reynard is pre-1.0, versions are milestone tags M0..M10 then v1.0.0.
   the script was wrong) and built.
 - Seven fuzz targets instead of one; valgrind follows into the program under
   test; new tests `shared_tables` and `foxpro_files`; every conformance case
-  also runs from its compiled program; conformance cases 98-107.
+  also runs from its compiled program; conformance cases 98-108.
 
 ## [1.0.0] — M0..M10
 

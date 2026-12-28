@@ -87,6 +87,10 @@ static void cmdwin_render(struct rx_ui* ui, rx_win* w) {
     scr_fill(&ui->scr, ix, iy, iw, ih, ' ', RXA_CMD); /* opaque interior */
     int input_row = iy + ih - 1;
     int nscroll = ih - 1;
+    if (c->npend > 0 && nscroll > 0) { /* a line that ? left open */
+        nscroll--;
+        scr_textn_clip(&ui->scr, ix, iy + nscroll, c->pend, c->npend, RXA_CMD, iw);
+    }
     for (int r = 0; r < nscroll; r++) {
         long li = (long)c->nlines - nscroll + r;
         if (li < 0) {
@@ -106,6 +110,7 @@ static int cmdwin_key(struct rx_ui* ui, rx_win* w, const rkey* k) {
     switch (k->sym) {
     case RXK_ENTER: {
         char* line = rx_strdup(c->ed.buf ? c->ed.buf : "");
+        rx_out_endline(ui->ctx);
         if (line[0]) {
             cmdwin_out(c, line, strlen(line));
             cmdwin_out(c, "\n", 1);

@@ -203,8 +203,8 @@ static int f_acopy(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
     for (size_t k = 0; k < count; k++) {
         rval v;
         rx_rval_undef(&v);
-        if (rx_array_get(c, sn, start + k, 1, &v) == R_OK) {
-            if (rx_array_set(c, dn, dstart + k, 1, &v) == R_OK) {
+        if (rx_array_get(c, sn, start + k, 0, &v) == R_OK) {
+            if (rx_array_set(c, dn, dstart + k, 0, &v) == R_OK) {
                 copied++;
             }
             rx_rval_free(&v);
@@ -374,7 +374,7 @@ static int f_ascan(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
     for (size_t k = 0; k < count; k++) {
         rval v;
         rx_rval_undef(&v);
-        if (rx_array_get(c, nm, start + k, 1, &v) == R_OK) {
+        if (rx_array_get(c, nm, start + k, 0, &v) == R_OK) {
             if (val_eq(c, &v, &argv[1])) {
                 rx_rval_free(&v);
                 f_num(c, out, (double)(start + k));

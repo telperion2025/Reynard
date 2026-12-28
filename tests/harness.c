@@ -2412,8 +2412,8 @@ static int foxpro_mode(const char* bin, const char* dir, const char* workroot) {
     sh_expect(absbin, wd, "names.prg",
               "SET TALK OFF\nUSE employees\n? KEY(2)\nSET ORDER TO TAG department\nSCAN\n"
               "? TRIM(department), TRIM(lastname)\nENDSCAN\nAPPEND BLANK\n"
-              "REPLACE department WITH \"Nursery\", lastname WITH \"Pan\"\nSCAN\n"
-              "?? TRIM(lastname) + \";\"\nENDSCAN\n?\n",
+              "REPLACE department WITH \"Nursery\", lastname WITH \"Pan\"\n?\nSCAN\n"
+              "?? TRIM(lastname) + \";\"\nENDSCAN\n",
               "departmentname\nMarketing Buchanan\nPurchasing Leverling\nSales Davolio\n"
               "Buchanan;Pan;Leverling;Davolio;\n",
               "Reynard follows keys on long field names");
@@ -2433,12 +2433,12 @@ static int foxpro_mode(const char* bin, const char* dir, const char* workroot) {
     sh_expect(
         absbin, wd, "idx.prg",
         "SET TALK OFF\nUSE cdata\nSET ORDER TO TAG bynval\nSCAN\n?? TRIM(code) + "
-        "\";\"\nENDSCAN\n?\n"
+        "\";\"\nENDSCAN\n"
         "COPY STRUCTURE TO four\nUSE four\n"
         "APPEND BLANK\nREPLACE code WITH \"DELTA\"\nAPPEND BLANK\nREPLACE code WITH \"ALPHA\"\n"
         "APPEND BLANK\nREPLACE code WITH \"CHARLIE\"\nAPPEND BLANK\n"
-        "REPLACE code WITH \"BRAVO\"\nSET INDEX TO bycode\nSCAN\n?? TRIM(code) + "
-        "\";\"\nENDSCAN\n?\n"
+        "REPLACE code WITH \"BRAVO\"\nSET INDEX TO bycode\n?\nSCAN\n?? TRIM(code) + "
+        "\";\"\nENDSCAN\n"
         "SEEK \"CHARLIE\"\n? FOUND(), RECNO()\n",
         "BRAVO;ALPHA;CHARLIE;\nALPHA;BRAVO;CHARLIE;DELTA;\nT 3\n",
         "Reynard uses an .IDX file made by another program");

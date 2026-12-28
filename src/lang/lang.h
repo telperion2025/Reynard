@@ -446,10 +446,15 @@ typedef struct rx_menu_def {
     int shown;
 } rx_menu_def;
 
+/* rx_ctx.line_open: what still ends the line at the end of a run */
+#define RX_LINE_OPEN 1 /* ? began the line: a line end is written */
+#define RX_LINE_PART 2 /* only ??: the output stops without a line end */
+
 struct rx_ctx {
     FILE* out; /**< batch stdout (or -o file); NULL in interactive */
     int (*out_fn)(void* ud, const char* s, size_t n); /**< interactive output hook (M3) */
     void* out_ud;
+    int line_open; /**< 0, or RX_LINE_*: ? or ?? wrote a line that has no end yet */
     void (*msg_line)(void* ud, const char* s); /**< interactive message-line hook (M3) */
     void* msg_ud;
     int test_mode; /**< -t: DATE()/TIME()/RAND() frozen to seed */
@@ -588,7 +593,13 @@ void rx_format_error(const r_err* err, const char* srcline, char* out, size_t ou
 
 /* ============================ output ============================ */
 
+/** Write text; a line that ? or ?? left open is ended first. */
 int rx_out(rx_ctx* ctx, const char* s, size_t n);
+/** End the line that ? or ?? left open, if there is one. */
+int rx_out_endline(rx_ctx* ctx);
+/** The run ends, or the user types now: like rx_out_endline, but what only ??
+    wrote stays without a line end. */
+int rx_out_finish(rx_ctx* ctx);
 int rx_outs(rx_ctx* ctx, const char* s);
 int rx_outf(rx_ctx* ctx, const char* fmt, ...);
 
@@ -746,9 +757,16 @@ int resolve_index_m6(rx_ctx* ctx, const char* name, char* out, size_t outsz);
 /* ---- M5: memvar scopes, arrays, procedures, files ---- */
 /** Find a memvar walking the frame chain, then the global table. */
 rx_memvar* rx_memvar_lookup(rx_ctx* ctx, const char* name);
-/** Define an array memvar (DIMENSION a[d1] / a[d1,d2]); elements undefined. */
+/** The most elements a program can give an array (as in FoxPro 2.x). */
+#define RX_ARRAY_MAX 65000
+/** Define an array memvar (DIMENSION a[d1] / a[d1,d2]). An array that is there keeps
+    its elements, in order; new ones are .F. */
 int rx_array_def(rx_ctx* ctx, const char* name, size_t d1, size_t d2);
-/** Array element access; 1-based indexes per FoxPro AELEMENT. */
+/** A subscript from a program as an index; too small or too large ones become
+    an index that no array has. */
+size_t rx_array_index(double d);
+/** Array element access; 1-based indexes per FoxPro AELEMENT. With j == 0 the
+    elements of a table count on from row to row. */
 int rx_array_get(rx_ctx* ctx, const char* name, size_t i, size_t j, rval* out);
 int rx_array_set(rx_ctx* ctx, const char* name, size_t i, size_t j, const rval* v);
 /** Array dims of a memvar; 0,0 when not an array. */

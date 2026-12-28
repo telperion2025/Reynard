@@ -112,3 +112,4 @@ by CI (`.github/workflows/ci.yml` conformance-index job).
 | 105_err_in_function | §7.4 an error inside a function is reported once, with the line in the function |
 | 106_seek_case | §8.4 SEEK is case-sensitive, matches the start of the key with EXACT OFF and the whole key with EXACT ON |
 | 107_foxpro_forms | §8.6 REPLACE with FOR/ALL after the fields, SCATTER TO / GATHER FROM an array without the word ARRAY, SCATTER MEMVAR MEMO, zero bytes in text |
+| 108_arrays_print | §7.1 §7.5 arrays with ( ) and [ ] in DIMENSION/DECLARE/PUBLIC/STORE/assignment, one subscript for a table, a = x fills an array, new elements are .F.; ?? continues the line of ?; variables named like commands |

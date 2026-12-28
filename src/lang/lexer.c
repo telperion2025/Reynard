@@ -96,6 +96,16 @@ static void lx_skip_inline_comment(lexer* lx) {
     }
 }
 
+/* behind a line-initial word: does a variable of that name get a value,
+   text = "x" or text(1) = "x"? */
+static int lx_names_variable(const lexer* lx) {
+    size_t i = lx->pos;
+    while (i < lx->len && (lx->src[i] == ' ' || lx->src[i] == '\t')) {
+        i++;
+    }
+    return i < lx->len && (lx->src[i] == '=' || lx->src[i] == '(' || lx->src[i] == '[');
+}
+
 /* after a line-initial TEXT word: consume the raw block up to the ENDTEXT
    line, emitting a synthetic ENDTEXT word token so the parser can find the
    block end (parse_text captures the verbatim span from token offsets) */
@@ -292,7 +302,8 @@ int rx_lex(const char* src, const char* fname, rx_tok** out, size_t* nout, r_err
             lx_emit(&lx, TK_WORD, lx.src + start, tn, 0, 0);
             lx.toks[lx.n - 1].line = line;
             lx.toks[lx.n - 1].col = col;
-            if (line_start && tn == 4 && strncasecmp(lx.src + start, "TEXT", 4) == 0) {
+            if (line_start && tn == 4 && strncasecmp(lx.src + start, "TEXT", 4) == 0 &&
+                !lx_names_variable(&lx)) {
                 lx_skip_text_block(&lx);
             }
             continue;
