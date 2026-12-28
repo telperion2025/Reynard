@@ -14,6 +14,7 @@ status line on the last row (§6.1). Layering: `ui` includes only `lang`,
 | window.c | uniform pane stack: push/remove/top/hit-test, border-drag zones, clamp (§6.2) |
 | getsay.c | shared single-line editor core: cursor motion, Ctrl+Y, history ring persisted to `$XDG_CACHE_HOME/reynard/history` (1000 entries), Tab keyword completion (§6.4) |
 | cmdwin.c | the Command window: scrollback ring (5000 lines), input line, exec via `rx_run_source`, border move / corner resize |
+| scheme.c | the screen colors and COLOR SCHEME lines from reynard.cfg |
 | menudef.c | declarative FoxPro 2.x menu set with action/disabled/checked hooks (§6.3) |
 | menubar.c | row-0 rendering, pulldowns, mouse click-open/drag-sweep, F10/Alt/arrows keyboard path (§6.3, §5.4, App. C) |
 | statusbar.c | status line: message left; CAPS/NUM/clock/workarea+alias/rec N/M/DEL right (§6.5) |

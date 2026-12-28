@@ -54,6 +54,7 @@ set(RX_CORE_SOURCES
     src/ui/screenb.c
     src/ui/preview.c
     src/ui/rptb.c
+    src/ui/scheme.c
     src/ui/ui.c
     src/data/dbf.c
     src/data/dbf_create.c
@@ -64,18 +65,17 @@ set(RX_CORE_SOURCES
     src/data/workarea.c
     src/data/rlock.c
     src/data/journal.c
+    src/data/pack.c
     src/data/scope.c
     src/data/copyto.c
     src/data/cdx.c
-    src/data/idx.c
-    src/data/ntx_read.c
-    src/data/cdx.c
-    src/data/idx.c
+    src/data/cdx_file.c
     src/data/ntx_read.c
     src/lang/lexer.c
     src/lang/parser.c
     src/lang/expr_compile.c
     src/lang/vm.c
+    src/lang/macro.c
     src/lang/cmds_data.c
     src/lang/cmds_index.c
     src/lang/cmds_aggr.c
@@ -167,6 +167,41 @@ if(USE_SYSTEM_NCURSES)
     endif()
 endif()
 
+# USE_SYSTEM_NCURSES=off: fetch the pinned ncurses (vendor/fetch-ncurses.sh)
+# and build it as a static wide-character library inside the build tree.
+if(NOT USE_SYSTEM_NCURSES)
+    set(RX_VENDOR_SRC "${CMAKE_CURRENT_SOURCE_DIR}/vendor/ncurses")
+    if(NOT EXISTS "${RX_VENDOR_SRC}/configure")
+        message(STATUS "Fetching the vendored ncurses")
+        execute_process(COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/vendor/fetch-ncurses.sh"
+            RESULT_VARIABLE _fetch)
+        if(NOT _fetch EQUAL 0)
+            message(FATAL_ERROR "vendor/fetch-ncurses.sh failed. Unpack ncurses into "
+                "vendor/ncurses yourself, or configure with -DUSE_SYSTEM_NCURSES=on.")
+        endif()
+    endif()
+    include(ExternalProject)
+    set(RX_VENDOR_OUT "${CMAKE_CURRENT_BINARY_DIR}/ncurses")
+    # terminfo entries come from the system the program runs on
+    ExternalProject_Add(rx_ncurses
+        SOURCE_DIR "${RX_VENDOR_SRC}"
+        BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/ncurses-build"
+        CONFIGURE_COMMAND "${RX_VENDOR_SRC}/configure" "CC=${CMAKE_C_COMPILER}"
+            "--prefix=${RX_VENDOR_OUT}" --enable-widec --without-shared --with-normal
+            --without-debug --without-ada --without-cxx --without-cxx-binding --without-tests
+            --without-manpages --without-progs --disable-db-install --enable-overwrite
+            --with-default-terminfo-dir=/usr/share/terminfo
+            "--with-terminfo-dirs=/etc/terminfo:/lib/terminfo:/usr/share/terminfo:/usr/local/share/terminfo"
+        BUILD_COMMAND make -j4 libs
+        INSTALL_COMMAND make install.libs install.includes
+        BUILD_BYPRODUCTS "${RX_VENDOR_OUT}/lib/libncursesw.a")
+    file(MAKE_DIRECTORY "${RX_VENDOR_OUT}/include")
+    set(RX_NCURSES_INC "${RX_VENDOR_OUT}/include")
+    set(RX_NCURSESW_LIB "${RX_VENDOR_OUT}/lib/libncursesw.a")
+    set(RX_NCURSESW_FLAT ON)
+    set(RX_HAVE_NCURSES ON)
+endif()
+
 # term_ncurses.c is always compiled; it self-guards with RX_HAVE_NCURSES
 # and returns a NULL backend when ncurses is unavailable.
 list(APPEND RX_CORE_SOURCES src/term/term_ncurses.c)
@@ -189,6 +224,9 @@ if(RX_HAVE_NCURSES)
         target_compile_definitions(reynard_core PRIVATE RX_HAVE_NCURSES_H=1)
     endif()
     target_include_directories(reynard_core PRIVATE ${RX_NCURSES_INC})
+    if(TARGET rx_ncurses)
+        add_dependencies(reynard_core rx_ncurses)
+    endif()
     if(RX_NCURSESW_LIB)
         target_link_libraries(reynard_core PUBLIC ${RX_NCURSESW_LIB})
     else()
@@ -226,6 +264,16 @@ add_test(NAME rxp_repro
 add_test(NAME lock_race
     COMMAND reynard-harness lockrace
         ${CMAKE_CURRENT_BINARY_DIR}/test-work)
+add_test(NAME shared_tables
+    COMMAND reynard-harness shared
+        $<TARGET_FILE:reynard>
+        ${CMAKE_CURRENT_SOURCE_DIR}/testdata/gen
+        ${CMAKE_CURRENT_BINARY_DIR}/test-work-shared)
+add_test(NAME foxpro_files
+    COMMAND reynard-harness foxpro
+        $<TARGET_FILE:reynard>
+        ${CMAKE_CURRENT_SOURCE_DIR}/testdata/reference
+        ${CMAKE_CURRENT_BINARY_DIR}/test-work-foxpro)
 add_test(NAME golden_screens
     COMMAND reynard-harness golden
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden

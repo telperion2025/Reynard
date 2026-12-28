@@ -80,6 +80,16 @@ typedef struct term_backend {
 const term_backend* rx_term_script(void);
 /** ncurses production backend; NULL when built without ncurses. */
 const term_backend* rx_term_ncurses(void);
+/** Choose the mouse protocol and character set before init().
+ *  mouse: auto|sgr|u1000|1002|1015|gpm|sysmouse|off; utf8: 1 on, 0 off,
+ *  -1 as the locale says. Returns R_ERR_RANGE for an unknown mouse name. */
+int rx_term_configure(const char* mouse, int utf8);
+/** The escape sequence that turns the chosen mouse protocol on (enable = 1)
+ *  or off. Empty for off, gpm and sysmouse, where ncurses talks to the
+ *  console's mouse service itself. */
+const char* rx_term_mouse_seq(int enable);
+int rx_term_mouse_on(void); /**< 0 after mouse "off" */
+int rx_term_utf8(void);     /**< as given to rx_term_configure() */
 /** Diagnostic: number of blit calls since script backend init. */
 unsigned long rx_term_script_blit_count(void);
 

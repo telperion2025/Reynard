@@ -147,6 +147,17 @@ static rx_idxexpr* reg_ensure(rx_ctx* ctx, rx_dbf* dbf, int fi, int ti) {
     rx_index_file_path(dbf, fi, &fpath);
     rx_dbf_path(dbf, &dpath);
     rx_idxexpr* x = reg_find(ctx, dpath, fpath, name);
+    if (x && (strcmp(x->keytext, key) != 0 || strcmp(x->fortext ? x->fortext : "", fore) != 0)) {
+        /* the tag was redefined, perhaps by another process */
+        rx_expr_free(x->key_e);
+        rx_expr_free(x->for_e);
+        free(x->keytext);
+        free(x->fortext);
+        x->key_e = x->for_e = NULL;
+        x->keytext = rx_strdup(key);
+        x->fortext = fore[0] ? rx_strdup(fore) : NULL;
+        x->parsed = 0;
+    }
     if (!x) {
         x = reg_add(ctx, dpath, fpath, name, key, fore);
     }
@@ -289,91 +300,150 @@ static int for_passes(rx_ctx* ctx, rx_idxexpr* x) {
     return l == L_T;
 }
 
-int rx_index_rebuild_tag(rx_ctx* ctx, rx_dbf* dbf, int fi, int ti) {
+/* key and FOR expressions name fields without an alias, so they must run
+   with the table's own work area selected; returns the area to go back to */
+static int select_own_area(const rx_dbf* dbf) {
+    int saved = rx_wa_current();
+    rx_dbf* d;
+    for (int i = 0; i <= 255; i++) { /* 0 = the current one, usually right */
+        if (rx_wa_used(i) && rx_wa_dbf(i, &d) == R_OK && d == dbf) {
+            rx_wa_select(i);
+            break;
+        }
+    }
+    return saved;
+}
+
+/* set the key of the current record in one tag from its expressions */
+static int put_key(rx_ctx* ctx, rx_dbf* dbf, int fi, int ti, uint32_t recno) {
     rx_idxexpr* x = reg_ensure(ctx, dbf, fi, ti);
     if (!x || !x->key_e) {
         return ctx->err.code ? ctx->err.code : R_ERR_CDX_TAG;
     }
-    rx_index_clear(dbf, fi, ti);
+    int p = for_passes(ctx, x);
+    if (p < 0) {
+        return ctx->err.code ? ctx->err.code : R_ERR_TYPE;
+    }
+    if (!p) {
+        return rx_index_insert(dbf, fi, ti, NULL, recno);
+    }
+    rval v;
+    rx_rval_undef(&v);
+    int rc = rx_eval(ctx, x->key_e, &v, &ctx->err);
+    if (rc == R_OK) {
+        rc = rx_index_insert(dbf, fi, ti, &v, recno);
+    }
+    rx_rval_free(&v);
+    return rc;
+}
+
+int rx_index_rebuild_tag(rx_ctx* ctx, rx_dbf* dbf, int fi, int ti) {
+    const char* fpath = "";
+    rx_index_file_path(dbf, fi, &fpath);
+    size_t l = strlen(fpath);
+    if (l > 4 &&
+        (rx_strcasecmp(fpath + l - 4, ".ntx") == 0 || rx_strcasecmp(fpath + l - 4, ".ndx") == 0)) {
+        return R_OK; /* imported read-only */
+    }
+    int area = select_own_area(dbf);
     uint32_t n, saved;
     rx_dbf_recount(dbf, &n);
     rx_dbf_recno(dbf, &saved);
-    for (uint32_t r = 1; r <= n; r++) {
-        int rc = rx_dbf_goto(dbf, r);
-        if (rc != R_OK) {
-            return rc;
-        }
-        int p = for_passes(ctx, x);
-        if (p < 0) {
-            return R_ERR_TYPE;
-        }
-        if (!p) {
-            continue;
-        }
-        rval v;
-        rx_rval_undef(&v);
-        rc = rx_eval(ctx, x->key_e, &v, &ctx->err);
-        if (rc != R_OK) {
-            return rc;
-        }
-        rc = rx_index_insert(dbf, fi, ti, &v, r);
-        rx_rval_free(&v);
-        if (rc != R_OK) {
-            return rc;
+    int rc = rx_index_clear(dbf, fi, ti);
+    for (uint32_t r = 1; r <= n && rc == R_OK; r++) {
+        rc = rx_dbf_goto(dbf, r);
+        if (rc == R_OK) {
+            rc = put_key(ctx, dbf, fi, ti, r);
         }
     }
     rx_goto_logical(dbf, saved);
-    return R_OK;
+    rx_wa_select(area);
+    return rc;
 }
 
 int rx_index_rebuild_all(rx_ctx* ctx, rx_dbf* dbf) {
+    /* lock first: a record another program adds later gets its keys from it */
     int nf = rx_index_file_count(dbf);
+    int lrc = nf ? rx_index_begin_change(dbf) : R_OK;
+    if (lrc != R_OK) {
+        return lrc;
+    }
     for (int fi = 0; fi < nf; fi++) {
-        int nt = rx_tag_count(dbf, fi);
-        for (int ti = 0; ti < nt; ti++) {
+        for (int ti = 0; ti < rx_tag_count(dbf, fi); ti++) {
             int rc = rx_index_rebuild_tag(ctx, dbf, fi, ti);
             if (rc != R_OK) {
                 return rc;
             }
         }
     }
+    rx_index_set_stale(dbf, 0);
     return R_OK;
 }
 
 int rx_index_maintain_rec(rx_ctx* ctx, rx_dbf* dbf, uint32_t recno) {
-    int rc = rx_index_delete_rec(dbf, recno);
-    if (rc != R_OK) {
-        return rc;
-    }
     int nf = rx_index_file_count(dbf);
-    for (int fi = 0; fi < nf; fi++) {
-        int nt = rx_tag_count(dbf, fi);
-        for (int ti = 0; ti < nt; ti++) {
-            rx_idxexpr* x = reg_ensure(ctx, dbf, fi, ti);
-            if (!x || !x->key_e) {
-                return ctx->err.code ? ctx->err.code : R_ERR_CDX_TAG;
-            }
-            int p = for_passes(ctx, x);
-            if (p < 0) {
-                return R_ERR_TYPE;
-            }
-            if (!p) {
-                continue;
-            }
-            rval v;
-            rx_rval_undef(&v);
-            rc = rx_eval(ctx, x->key_e, &v, &ctx->err);
-            if (rc != R_OK) {
-                return rc;
-            }
-            rc = rx_index_insert(dbf, fi, ti, &v, recno);
-            rx_rval_free(&v);
-            if (rc != R_OK) {
-                return rc;
-            }
+    if (nf == 0) {
+        return R_OK;
+    }
+    int rc = rx_index_begin_change(dbf); /* may reload the tag list */
+    int area = select_own_area(dbf);
+    for (int fi = 0; fi < nf && rc == R_OK; fi++) {
+        for (int ti = 0; ti < rx_tag_count(dbf, fi) && rc == R_OK; ti++) {
+            rc = put_key(ctx, dbf, fi, ti, recno);
         }
     }
-    return R_OK;
+    rx_wa_select(area);
+    return rc;
+}
+
+/* Finish opening index files: find out the key types only an evaluation can
+   tell, read the keys, and rebuild indexes that do not match the table. */
+int rx_index_opened(rx_ctx* ctx, rx_dbf* dbf) {
+    int area = select_own_area(dbf);
+    r_err saved = ctx->err;
+    for (int fi = 0; fi < rx_index_file_count(dbf); fi++) {
+        for (int ti = 0; ti < rx_tag_count(dbf, fi); ti++) {
+            if (!rx_tag_key_type(dbf, fi, ti)) {
+                rx_idxexpr* x = reg_ensure(ctx, dbf, fi, ti);
+                rval v;
+                rx_rval_undef(&v);
+                if (x && x->key_e && rx_eval(ctx, x->key_e, &v, &ctx->err) == R_OK) {
+                    rx_tag_set_key_type(dbf, fi, ti, &v);
+                }
+                rx_rval_free(&v);
+            }
+            uint32_t n;
+            rx_index_key_count(dbf, fi, ti, &n);
+        }
+    }
+    ctx->err = saved; /* a key we cannot evaluate only matters on a change */
+    rx_wa_select(area);
+    if (!rx_index_stale(dbf)) {
+        return R_OK;
+    }
+    int rc = rx_index_rebuild_all(ctx, dbf);
+    if (rc == R_OK) {
+        rc = rx_index_flush(dbf);
+    }
+    return rc;
+}
+
+int rx_command_finish(rx_ctx* ctx) {
+    int rc = rx_data_command_end();
+    rx_dbf* d;
+    while ((d = rx_data_next_stale()) != NULL) {
+        int brc = rx_index_rebuild_all(ctx, d);
+        if (brc != R_OK) {
+            rx_index_set_stale(d, 2); /* one attempt; REINDEX can repeat it */
+        } else {
+            brc = rx_index_flush(d);
+        }
+        if (brc != R_OK) {
+            rc = brc;
+        }
+        rx_data_command_end();
+    }
+    return rc;
 }
 
 /* ============================ INDEX ON ============================ */
@@ -415,14 +485,14 @@ int rx_cmd_index_on(rx_ctx* ctx, rx_stmt* s) {
         const char* base = strrchr(cdxpath, '/');
         base = base ? base + 1 : cdxpath;
         size_t l = 0;
-        while (base[l] && base[l] != '.' && l < 11) {
+        while (base[l] && base[l] != '.' && l < 10) {
             tagname[l] = (char)toupper((unsigned char)base[l]);
             l++;
         }
         tagname[l] = '\0';
         cdx = cdxpath;
     } else if (strcmp(mode, "TAG") == 0 && s->nstrs >= 2) {
-        snprintf(tagname, sizeof(tagname), "%s", s->strs[1]);
+        snprintf(tagname, sizeof(tagname), "%.10s", s->strs[1]); /* as FoxPro does */
         for (char* c = tagname; *c; c++) {
             *c = (char)toupper((unsigned char)*c);
         }
@@ -466,34 +536,34 @@ int rx_cmd_index_on(rx_ctx* ctx, rx_stmt* s) {
     }
     const char* keytext = s->keytext ? s->keytext : "";
     rc = rx_index_create(dbf, tagname, cdx, keytext, fortext, flags, 0);
+    if (rc == R_ERR_CDX_VARIANT || rc == R_ERR_CDX_NODE) {
+        return rx_raise(ctx, rc, s->line, s->col,
+                        "The existing index file is not one Reynard can read; it was not changed");
+    }
     if (rc != R_OK) {
         return rx_raise(ctx, rc, s->line, s->col, "Cannot create index tag %s", tagname);
     }
     int fi, ti;
-    const char* dpath;
-    rx_dbf_path(dbf, &dpath);
-    char spath[264];
-    if (cdx) {
-        snprintf(spath, sizeof(spath), "%.263s", cdx);
-    } else {
-        snprintf(spath, sizeof(spath), "%.263s", dpath);
-        size_t l = strlen(spath);
-        if (l >= 4 && rx_strcasecmp(spath + l - 4, ".dbf") == 0) {
-            snprintf(spath + l - 4, sizeof(spath) - l + 4, ".cdx");
-        } else {
-            strncat(spath, ".cdx", sizeof(spath) - strlen(spath) - 1);
-        }
+    const char* fpath = cdx;
+    if (!cdx) {
+        rx_index_file_path(dbf, 0, &fpath); /* the structural CDX comes first */
     }
-    rc = rx_index_find_tag(dbf, spath, tagname, &fi, &ti);
+    rc = rx_index_find_tag(dbf, fpath, tagname, &fi, &ti);
     if (rc != R_OK) {
         return rx_raise(ctx, R_ERR_CDX_TAG, s->line, s->col, "Index tag %s not found", tagname);
     }
     rc = rx_index_rebuild_tag(ctx, dbf, fi, ti);
+    if (rc == R_ERR_STR_OVERFLOW) {
+        return rx_raise(ctx, rc, s->line, s->col, "Index keys are limited to 240 bytes");
+    }
     if (rc != R_OK) {
         return rx_raise(ctx, rc, s->line, s->col, "INDEX ON failed");
     }
     rx_index_order_set(dbf, fi, ti); /* the new tag becomes controlling */
-    rx_index_flush(dbf);
+    rc = rx_index_flush(dbf);
+    if (rc != R_OK) {
+        return rx_raise(ctx, rc, s->line, s->col, "Cannot write the index file");
+    }
     if (ctx->set.talk) {
         uint32_t k = 0;
         rx_index_key_count(dbf, fi, ti, &k);
@@ -523,6 +593,9 @@ int rx_cmd_seek(rx_ctx* ctx, rx_stmt* s) {
     int found = 0;
     rc = rx_index_seek(dbf, &v, ctx->set.exact, &recno, &found);
     rx_rval_free(&v);
+    if (rc == R_ERR_TYPE) {
+        return rx_raise(ctx, rc, s->line, s->col, "SEEK value does not match the key type");
+    }
     if (rc != R_OK) {
         return rx_raise(ctx, rc, s->line, s->col, "SEEK failed");
     }
@@ -573,8 +646,8 @@ int rx_cmd_reindex(rx_ctx* ctx, rx_stmt* s) {
     if (rc != R_OK) {
         return rx_raise(ctx, rc, s->line, s->col, "REINDEX failed");
     }
-    rx_index_flush(dbf);
-    return R_OK;
+    rc = rx_index_flush(dbf);
+    return rc == R_OK ? R_OK : rx_raise(ctx, rc, s->line, s->col, "Cannot write the index file");
 }
 
 /* ============================ SET INDEX TO ============================ */
@@ -617,6 +690,10 @@ int rx_cmd_set_index(rx_ctx* ctx, rx_stmt* s) {
         if (rc != R_OK) {
             return rx_raise(ctx, rc, s->line, s->col, "Cannot open index %s", path);
         }
+    }
+    rc = rx_index_opened(ctx, dbf);
+    if (rc != R_OK) {
+        return rx_raise(ctx, rc, s->line, s->col, "Cannot rebuild an out-of-date index");
     }
     int fi, ti;
     rx_index_order_get(dbf, &fi, &ti);

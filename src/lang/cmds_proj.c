@@ -687,7 +687,7 @@ int rx_cmd_build_project(rx_ctx* ctx, rx_stmt* s) {
     for (size_t i = 0; i < pj.nfiles; i++) {
         char full[900];
         snprintf(full, sizeof(full), "%s/%s", pj.dir, pj.files[i].rel);
-        if (access(full, R_OK) != 0) {
+        if (!rx_file_readable(full)) {
             size_t l = strlen(missing);
             snprintf(missing + l, sizeof(missing) - l, "%s%s", nmiss ? ", " : "", pj.files[i].rel);
             nmiss++;
@@ -695,7 +695,7 @@ int rx_cmd_build_project(rx_ctx* ctx, rx_stmt* s) {
     }
     char mainfull[900];
     snprintf(mainfull, sizeof(mainfull), "%s/%s", pj.dir, pj.main);
-    if (access(mainfull, R_OK) != 0) {
+    if (!rx_file_readable(mainfull)) {
         size_t l = strlen(missing);
         snprintf(missing + l, sizeof(missing) - l, "%s%s", nmiss ? ", " : "", pj.main);
         nmiss++;
@@ -710,7 +710,7 @@ int rx_cmd_build_project(rx_ctx* ctx, rx_stmt* s) {
     snprintf(rpppath, sizeof(rpppath), "%s/%s.rpp", pj.dir, pj.name);
 
     /* timestamp/content recompile: identical sources -> skip */
-    if (access(rpppath, R_OK) == 0 && rpp_up_to_date(rpppath, &pj)) {
+    if (rx_file_readable(rpppath) && rpp_up_to_date(rpppath, &pj)) {
         if (ctx->set.talk) {
             rx_outf(ctx, "Project '%s' is up to date (%s).\n", pj.name, rpppath);
         }
@@ -1167,7 +1167,7 @@ int rx_resolve_res(rx_ctx* ctx, const char* name, const char* ext, char* out, si
         char pc[1024];
         snprintf(pc, sizeof(pc), "%s", ctx->set.path);
         char* save = NULL;
-        for (char* d = strtok_r(pc, ",", &save); d; d = strtok_r(NULL, ",", &save)) {
+        for (char* d = strtok_r(pc, ",;", &save); d; d = strtok_r(NULL, ",;", &save)) {
             char cand[700];
             snprintf(cand, sizeof(cand), "%s/%s", d, base);
             f = fopen(cand, "rb");

@@ -29,6 +29,11 @@ static char* dup_range(const char* s, size_t n, size_t off, size_t len) {
     return r;
 }
 
+/* a numeric argument as a character count, clamped to 0..SIZE_MAX/2 */
+static size_t count_arg(double k) {
+    return k >= 1 ? (k < 1e9 ? (size_t)k : (size_t)1000000000) : 0;
+}
+
 static int f_len(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* err) {
     if (f_argc(err, argc, 1, "LEN") != 0) {
         return err->code;
@@ -36,7 +41,7 @@ static int f_len(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* err
     const char* s;
     size_t n;
     if (rv_to_str(&argv[0], &s, &n)) {
-        f_num(c, out, (double)n);
+        f_num(c, out, (double)utf8_length(s, n));
         return R_OK;
     }
     double d;
@@ -67,9 +72,7 @@ static int f_upper(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
         return err->code;
     }
     char* r = dup_range(s, n, 0, n);
-    for (size_t i = 0; i < n; i++) {
-        r[i] = (char)toupper((unsigned char)r[i]);
-    }
+    utf8_setcase(r, n, 1);
     f_str(out, r, n);
     (void)c;
     return R_OK;
@@ -87,9 +90,7 @@ static int f_lower(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
         return err->code;
     }
     char* r = dup_range(s, n, 0, n);
-    for (size_t i = 0; i < n; i++) {
-        r[i] = (char)tolower((unsigned char)r[i]);
-    }
+    utf8_setcase(r, n, 0);
     f_str(out, r, n);
     (void)c;
     return R_OK;
@@ -108,17 +109,15 @@ static int trim_impl(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err*
         return err->code;
     }
     size_t a = 0, b = n;
-    if (mode != 2) { /* not RTRIM: trim left */
-        while (a < b && isspace((unsigned char)s[a])) {
+    if (mode == 1 || mode == 3) { /* LTRIM and ALLTRIM */
+        while (a < b && s[a] == ' ') {
             a++;
         }
     }
-    if (mode != 1) { /* not LTRIM: trim right */
-        while (b > a && isspace((unsigned char)s[b - 1])) {
+    if (mode != 1) { /* TRIM is RTRIM: the left side stays */
+        while (b > a && s[b - 1] == ' ') {
             b--;
         }
-    }
-    if (mode == 3) { /* ALLTRIM trims both, including interior runs kept */
     }
     f_str(out, dup_range(s, n, a, b - a), b - a);
     (void)c;
@@ -155,8 +154,8 @@ static int f_left(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* er
         snprintf(err->msg, sizeof(err->msg), "LEFT() type mismatch");
         return err->code;
     }
-    size_t len = k < 0 ? 0 : (size_t)k;
-    f_str(out, dup_range(s, n, 0, len), len > n ? n : len);
+    size_t len = utf8_offset(s, n, count_arg(k));
+    f_str(out, dup_range(s, n, 0, len), len);
     (void)c;
     return R_OK;
 }
@@ -175,8 +174,8 @@ static int f_right(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
         snprintf(err->msg, sizeof(err->msg), "RIGHT() type mismatch");
         return err->code;
     }
-    size_t len = k < 0 ? 0 : (size_t)k;
-    size_t off = len > n ? 0 : n - len;
+    size_t len = count_arg(k), have = utf8_length(s, n);
+    size_t off = len > have ? 0 : utf8_offset(s, n, have - len);
     f_str(out, dup_range(s, n, off, n - off), n - off);
     (void)c;
     return R_OK;
@@ -204,15 +203,8 @@ static int f_substr(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* 
     if (start < 1) {
         start = 1;
     }
-    size_t off = (size_t)start - 1;
-    if (off > n) {
-        off = n;
-    }
-    size_t avail = n - off;
-    size_t take = len < 0 ? avail : (size_t)len;
-    if (take > avail) {
-        take = avail;
-    }
+    size_t off = utf8_offset(s, n, count_arg(start) - 1);
+    size_t take = argc < 3 ? n - off : utf8_offset(s + off, n - off, count_arg(len));
     f_str(out, dup_range(s, n, off, take), take);
     (void)c;
     return R_OK;
@@ -230,30 +222,22 @@ static int at_impl(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
         snprintf(err->msg, sizeof(err->msg), "%s() expects character arguments", nm);
         return err->code;
     }
-    size_t found = 0;
-    if (nn == 0) {
-        found = 1;
-    } else {
-        for (size_t i = 0; i + nn <= hn; i++) {
-            int ok = 1;
-            for (size_t j = 0; j < nn; j++) {
-                char a = hay[i + j], b = needle[j];
-                if (caseless) {
-                    a = (char)tolower((unsigned char)a);
-                    b = (char)tolower((unsigned char)b);
-                }
-                if (a != b) {
-                    ok = 0;
-                    break;
-                }
-            }
-            if (ok) {
-                found = i + 1;
-                break;
-            }
+    char *fneedle = NULL, *fhay = NULL;
+    if (caseless) {
+        needle = fneedle = dup_range(needle, nn, 0, nn);
+        hay = fhay = dup_range(hay, hn, 0, hn);
+        utf8_setcase(fneedle, nn, 0);
+        utf8_setcase(fhay, hn, 0);
+    }
+    size_t found = nn == 0; /* an empty string is found at the start */
+    for (size_t i = 0; !found && i + nn <= hn; i++) {
+        if (memcmp(hay + i, needle, nn) == 0) {
+            found = i + 1;
         }
     }
-    f_num(c, out, (double)found);
+    f_num(c, out, found ? (double)utf8_length(hay, found - 1) + 1 : 0);
+    free(fneedle);
+    free(fhay);
     return R_OK;
 }
 
@@ -287,7 +271,7 @@ static int f_rat(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* err
             }
         }
     }
-    f_num(c, out, (double)found);
+    f_num(c, out, found ? (double)utf8_length(hay, found - 1) + 1 : 0);
     return R_OK;
 }
 
@@ -420,65 +404,58 @@ static int pad_impl(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* 
         snprintf(err->msg, sizeof(err->msg), "%s() expects numeric width", nm);
         return err->code;
     }
-    char fill = ' ';
+    const char* fill = " ";
+    size_t fl = 1;
     if (argc == 3) {
-        const char* fs;
         size_t fn;
-        if (!rv_to_str(&argv[2], &fs, &fn) || fn == 0) {
+        if (!rv_to_str(&argv[2], &fill, &fn) || fn == 0) {
             err->code = R_ERR_TYPE;
             snprintf(err->msg, sizeof(err->msg), "%s() pad character must be character", nm);
             return err->code;
         }
-        fill = fs[0];
+        fl = utf8_offset(fill, fn, 1);
     }
-    char tmp[320];
+    char tmp[400];
     const char* s;
     size_t n;
     double d;
-    if (rv_to_str(&argv[0], &s, &n)) {
-        /* character expression: copy out of the value buffer */
-        static _Thread_local char cbuf[320];
-        if (n >= sizeof(cbuf)) {
-            n = sizeof(cbuf) - 1;
+    if (!rv_to_str(&argv[0], &s, &n)) {
+        if (!rv_to_num(&argv[0], &d)) {
+            err->code = R_ERR_TYPE;
+            snprintf(err->msg, sizeof(err->msg), "%s() bad value type", nm);
+            return err->code;
         }
-        memcpy(cbuf, s, n);
-        cbuf[n] = '\0';
-        s = cbuf;
-    } else if (rv_to_num(&argv[0], &d)) {
         rx_format_num(tmp, sizeof(tmp), d, c->set.decimals, c->set.fixed);
         s = tmp;
         n = strlen(tmp);
-    } else {
-        err->code = R_ERR_TYPE;
-        snprintf(err->msg, sizeof(err->msg), "%s() bad value type", nm);
-        return err->code;
     }
-    size_t w = (size_t)(wd < 0 ? 0 : wd);
+    size_t w = count_arg(wd);
     if (w > 65500) {
         err->code = R_ERR_STR_OVERFLOW;
         snprintf(err->msg, sizeof(err->msg), "%s() width too large", nm);
         return err->code;
     }
-    char* r = malloc(w + 1);
-    if (!r) {
-        RX_FATAL("out of memory");
+    size_t have = utf8_length(s, n);
+    if (have > w) {
+        have = w;
+        n = utf8_offset(s, n, w);
     }
-    if (w <= n) {
-        memcpy(r, s, w);
-    } else if (mode == 0) { /* PADL: pad left */
-        memset(r, fill, w - n);
-        memcpy(r + (w - n), s, n);
-    } else if (mode == 1) { /* PADR */
-        memcpy(r, s, n);
-        memset(r + n, fill, w - n);
-    } else { /* PADC: center */
-        size_t left = (w - n) / 2;
-        memset(r, fill, left);
-        memcpy(r + left, s, n);
-        memset(r + left + n, fill, w - n - left);
+    size_t gap = w - have;
+    size_t left = mode == 0 ? gap : mode == 1 ? 0 : gap / 2;
+    strbuf sb;
+    sb_init(&sb);
+    for (size_t i = 0; i < left; i++) {
+        sb_put(&sb, fill, fl);
     }
-    r[w] = '\0';
-    f_str(out, r, w);
+    sb_put(&sb, s, n);
+    for (size_t i = left; i < gap; i++) {
+        sb_put(&sb, fill, fl);
+    }
+    if (!sb.buf) {
+        sb_putc(&sb, '\0');
+        sb.len = 0;
+    }
+    f_str(out, sb.buf, sb.len);
     return R_OK;
 }
 
@@ -506,14 +483,14 @@ static int f_strfn(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
         snprintf(err->msg, sizeof(err->msg), "STR() expects numeric");
         return err->code;
     }
-    int len = 10, dec = c->set.decimals;
+    int len = 10, dec = 0;
     if (argc >= 2) {
         double l;
         if (!rv_to_num(&argv[1], &l)) {
             err->code = R_ERR_TYPE;
             return err->code;
         }
-        len = (int)l;
+        len = l > 254 ? 254 : l < 0 ? 0 : (int)l;
     }
     if (argc == 3) {
         double dd;
@@ -521,16 +498,22 @@ static int f_strfn(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
             err->code = R_ERR_TYPE;
             return err->code;
         }
-        dec = (int)dd;
+        dec = dd > 18 ? 18 : dd < 0 ? 0 : (int)dd;
     }
-    if (len < 0) {
-        len = 0;
+    (void)c;
+    char tmp[400]; /* DBL_MAX has 309 digits */
+    /* decimals give way when the number does not fit; then it is asterisks */
+    while (snprintf(tmp, sizeof(tmp), "%*.*f", len, dec, d) > len) {
+        if (dec-- == 0) {
+            memset(tmp, '*', (size_t)len);
+            tmp[len] = '\0';
+            break;
+        }
     }
-    if (len > 254) {
-        len = 254;
+    char* sign = strchr(tmp, '-');
+    if (sign && !strpbrk(sign, "123456789")) {
+        *sign = ' '; /* a small negative number rounds to 0, not -0 */
     }
-    char tmp[320];
-    snprintf(tmp, sizeof(tmp), "%*.*f", len, dec, d);
     f_str(out, rx_strdup(tmp), strlen(tmp));
     return R_OK;
 }
@@ -603,14 +586,8 @@ static int f_stuff(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
     if (start < 1) {
         start = 1;
     }
-    size_t off = (size_t)start - 1;
-    if (off > ns) {
-        off = ns;
-    }
-    size_t d = del < 0 ? 0 : (size_t)del;
-    if (d > ns - off) {
-        d = ns - off;
-    }
+    size_t off = utf8_offset(src, ns, count_arg(start) - 1);
+    size_t d = utf8_offset(src + off, ns - off, count_arg(del));
     strbuf sb;
     sb_init(&sb);
     sb_put(&sb, src, off);
@@ -639,7 +616,10 @@ static int f_like(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* er
     /* wildcard match: * any run, ? any char */
     size_t pi = 0, si = 0, star = (size_t)-1, mark = 0;
     while (si < ns) {
-        if (pi < np && (pat[pi] == '?' || pat[pi] == s[si])) {
+        if (pi < np && pat[pi] == '?') {
+            pi++;
+            si += utf8_offset(s + si, ns - si, 1);
+        } else if (pi < np && pat[pi] != '*' && pat[pi] == s[si]) {
             pi++;
             si++;
         } else if (pi < np && pat[pi] == '*') {
@@ -669,30 +649,26 @@ static int f_inlist(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* 
         return err->code;
     }
     for (size_t i = 1; i < argc; i++) {
-        if (argv[0].t == argv[i].t) {
-            if (argv[0].t == RX_T_C && argv[i].t == RX_T_C) {
-                if (rstr_cmp(&argv[0].u.c, &argv[i].u.c) == 0) {
-                    f_logic(out, L_T);
-                    (void)c;
-                    return R_OK;
-                }
-                continue;
-            }
-            double a, b;
-            if (rv_to_num(&argv[0], &a) && rv_to_num(&argv[i], &b) && a == b) {
-                f_logic(out, L_T);
-                (void)c;
-                return R_OK;
-            }
-            if (argv[0].t == RX_T_L && argv[0].u.l == argv[i].u.l) {
-                f_logic(out, L_T);
-                (void)c;
-                return R_OK;
-            }
+        double a, b;
+        const char *sa, *sb;
+        size_t na, nb;
+        int eq = 0;
+        if (rv_to_str(&argv[0], &sa, &na)) {
+            eq = rv_to_str(&argv[i], &sb, &nb) && rx_str_eq(sa, na, sb, nb, c->set.exact);
+        } else if (rv_to_num(&argv[0], &a)) {
+            eq = rv_to_num(&argv[i], &b) && a == b;
+        } else if (argv[0].t == argv[i].t && argv[0].t == RX_T_L) {
+            eq = argv[0].u.l == argv[i].u.l;
+        } else if (argv[0].t == argv[i].t && argv[0].t == RX_T_D) {
+            eq = argv[0].u.d.y == argv[i].u.d.y && argv[0].u.d.m == argv[i].u.d.m &&
+                 argv[0].u.d.d == argv[i].u.d.d;
+        }
+        if (eq) {
+            f_logic(out, L_T);
+            return R_OK;
         }
     }
     f_logic(out, L_F);
-    (void)c;
     return R_OK;
 }
 
@@ -711,18 +687,18 @@ static int is_x(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* err,
         (void)c;
         return R_OK;
     }
-    int ok = 1;
-    for (size_t i = 0; i < n; i++) {
-        unsigned char ch = (unsigned char)s[i];
-        int good = which == 0   ? isalpha(ch)
-                   : which == 1 ? islower(ch)
-                   : which == 2 ? isupper(ch)
-                                : isdigit(ch);
-        if (!good) {
-            ok = 0;
-            break;
-        }
-    }
+    /* these look at the first character only */
+    uint32_t cp;
+    char up[4], lo[4];
+    size_t l = utf8_decode(s, n, &cp);
+    memcpy(up, s, l);
+    memcpy(lo, s, l);
+    utf8_setcase(up, l, 1);
+    utf8_setcase(lo, l, 0);
+    int ok = which == 0   ? utf8_is_letter(cp)
+             : which == 1 ? memcmp(s, up, l) != 0
+             : which == 2 ? memcmp(s, lo, l) != 0
+                          : cp >= '0' && cp <= '9';
     f_logic(out, ok ? L_T : L_F);
     (void)c;
     return R_OK;
@@ -757,18 +733,22 @@ static int f_proper(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* 
     }
     char* r = dup_range(s, n, 0, n);
     int newword = 1;
-    for (size_t i = 0; i < n; i++) {
-        if (isalpha((unsigned char)r[i])) {
-            r[i] = (char)(newword ? toupper((unsigned char)r[i]) : tolower((unsigned char)r[i]));
-            newword = 0;
-        } else {
-            newword = 1;
+    for (size_t i = 0; i < n;) {
+        uint32_t cp;
+        size_t l = utf8_decode(r + i, n - i, &cp);
+        int letter = utf8_is_letter(cp);
+        if (letter) {
+            utf8_setcase(r + i, l, newword);
         }
+        newword = !letter;
+        i += l;
     }
     f_str(out, r, n);
     (void)c;
     return R_OK;
 }
+
+static int f_isblank(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* err);
 
 static int f_empty(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* err) {
     if (f_argc(err, argc, 1, "EMPTY") != 0) {
@@ -778,8 +758,7 @@ static int f_empty(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
     rx_logic res = L_F;
     switch (v->t) {
     case RX_T_C:
-        res = v->u.c.n == 0 ? L_T : L_F;
-        break;
+        return f_isblank(c, argc, argv, out, err);
     case RX_T_N:
     case RX_T_B: {
         double d;
@@ -890,7 +869,12 @@ static int f_type(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* er
     }
     if (argv[0].t == RX_T_C && argv[0].u.c.utf8) {
         char t = 'U';
-        rx_memvar* mv = rx_memvar_lookup(c, argv[0].u.c.utf8);
+        rx_dbf* cur;
+        size_t fidx;
+        /* a field hides a memvar of the same name, as in expressions */
+        int is_field = rx_wa_dbf(0, &cur) == R_OK && argv[0].u.c.n <= 10 &&
+                       rx_dbf_field_index(cur, argv[0].u.c.utf8, &fidx) == R_OK;
+        rx_memvar* mv = is_field ? NULL : rx_memvar_lookup(c, argv[0].u.c.utf8);
         if (mv) {
             if (mv->is_array) {
                 t = 'A';
@@ -938,6 +922,7 @@ static int f_type(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* er
                             break;
                         case RFT_N:
                         case RFT_F:
+                        case RFT_I:
                             t = 'N';
                             break;
                         case RFT_Y:

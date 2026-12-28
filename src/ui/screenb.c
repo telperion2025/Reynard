@@ -119,7 +119,7 @@ static void designer_render(rx_ui* ui, const scr_file* sf, int cy, int cx, int b
 static int designer_prompt(rx_ui* ui, const scr_file* sf, int cy, int cx, int boxmode, int br,
                            int bc, const char* prompt, char* out, size_t outsz) {
     getsay ed;
-    gs_init(&ed, 0);
+    gs_init(&ed, GS_MAXHIST);
     int cancelled = 0;
     for (;;) {
         designer_render(ui, sf, cy, cx, boxmode, br, bc, prompt, &ed);

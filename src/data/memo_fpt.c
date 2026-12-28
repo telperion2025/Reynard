@@ -5,9 +5,10 @@
  * @brief FoxPro FPT memo files (spec \u00a78.3): 512-byte header block with a
  *        big-endian next-free block number (offset 0) and block size
  *        (offset 6, default 64). Blocks carry an 8-byte header: type (BE32,
- *        0 = text) and payload length (BE32), then the payload. Writes
- *        overwrite in place when the new memo fits the old allocation,
- *        otherwise extend from the free list. Text is converted between
+ *        0 = picture, 1 = text) and payload length (BE32), then the
+ *        payload. Writes overwrite in place when the new memo fits the old
+ *        allocation, otherwise take the next free block from the file
+ *        header, which the caller has locked (rx_hdr_lock). Text is converted between
  *        the DBF code page and UTF-8 at this boundary.
  */
 /* POSIX system headers come before project headers here: <unistd.h>
@@ -32,6 +33,8 @@ static void wrbe32(uint8_t* p, uint32_t v) {
     p[2] = (uint8_t)(v >> 8);
     p[3] = (uint8_t)v;
 }
+
+#define MEMO_MAX (64u * 1024 * 1024) /* refuse implausible lengths */
 
 /* convert UTF-8 text to the DBF code page for storage */
 static int to_file_cp(const rx_dbf* dbf, const char* utf8, size_t n, uint8_t** out, size_t* outn) {
@@ -84,7 +87,7 @@ static int from_file_cp(const rx_dbf* dbf, const uint8_t* raw, size_t n, r_str* 
 }
 
 int rx_memo_fpt_read_raw(rx_dbf* dbf, uint32_t blk, uint8_t** bytes, size_t* n) {
-    uint32_t bs = dbf->memo_bs ? dbf->memo_bs : 64;
+    uint32_t bs = dbf->memo_bs;
     off_t off = (off_t)blk * bs;
     uint8_t h[8];
     ssize_t got = pread(dbf->memo_fd, h, sizeof(h), off);
@@ -92,7 +95,7 @@ int rx_memo_fpt_read_raw(rx_dbf* dbf, uint32_t blk, uint8_t** bytes, size_t* n) 
         return R_ERR_DBF_MEMO;
     }
     uint32_t len = be32(h + 4);
-    if (len > 64u * 1024 * 1024) {
+    if (len > MEMO_MAX) {
         return R_ERR_DBF_MEMO; /* implausible: corrupt header */
     }
     uint8_t* buf = malloc(len ? len : 1);
@@ -139,72 +142,58 @@ int rx_memo_fpt_write(rx_dbf* dbf, const char* data, size_t n, uint32_t old_blk,
     if (rc != R_OK) {
         return rc;
     }
-    uint32_t bs = dbf->memo_bs ? dbf->memo_bs : 64;
-    /* journal the before-image before touching anything */
-    if (dbf->in_txn && old_blk) {
-        uint8_t h[8];
-        off_t ooff = (off_t)old_blk * bs;
-        if (pread(dbf->memo_fd, h, 8, ooff) == 8) {
-            uint32_t old_len = be32(h + 4);
-            uint8_t* old = malloc(old_len ? old_len : 1);
-            struct stat st;
-            long oldsize = 0;
-            if (fstat(dbf->memo_fd, &st) == 0) {
-                oldsize = (long)st.st_size;
-            }
-            if (old && pread(dbf->memo_fd, old, old_len, ooff + 8) == (ssize_t)old_len) {
-                rc = rx_journal_memo(dbf, old_blk, old, old_len, oldsize);
-            } else {
-                rc = rx_journal_memo(dbf, old_blk, NULL, 0, oldsize);
-            }
-            free(old);
-            if (rc != R_OK) {
-                free(cp);
-                return rc;
-            }
-        }
+    if (cn > MEMO_MAX) {
+        free(cp);
+        return R_ERR_STR_OVERFLOW;
     }
-    uint32_t need = 8 + (uint32_t)cn;
-    uint32_t alloc = (need + bs - 1) / bs * bs;
+    uint32_t bs = dbf->memo_bs;
+    size_t need = 8 + cn;
+    size_t alloc = (need + bs - 1) / bs * bs;
     uint32_t blk = 0;
-    int in_place = 0;
     if (old_blk) {
         uint8_t h[8];
-        off_t ooff = (off_t)old_blk * bs;
-        if (pread(dbf->memo_fd, h, 8, ooff) == 8) {
-            uint32_t old_len = be32(h + 4);
-            uint32_t old_alloc = (8 + old_len + bs - 1) / bs * bs;
-            if (need <= old_alloc) {
+        if (pread(dbf->memo_fd, h, 8, (off_t)old_blk * bs) == 8) {
+            uint64_t old_alloc = ((uint64_t)be32(h + 4) + 8 + bs - 1) / bs * bs;
+            if (need <= old_alloc && be32(h + 4) <= MEMO_MAX) {
                 blk = old_blk;
-                in_place = 1;
             }
         }
     }
-    if (!in_place) {
-        blk = dbf->memo_next;
-        dbf->memo_next = blk + alloc / bs;
+    if (!blk) {
         uint8_t nh[4];
-        wrbe32(nh, dbf->memo_next);
-        if (pwrite(dbf->memo_fd, nh, 4, 0) != 4) {
+        if (pread(dbf->memo_fd, nh, 4, 0) != 4) {
             free(cp);
-            return R_ERR_IO_WRITE;
+            return R_ERR_IO_READ;
+        }
+        blk = be32(nh);
+        if (blk < rx_memo_first(dbf)) { /* damaged header: go to the end */
+            struct stat st;
+            if (fstat(dbf->memo_fd, &st) != 0) {
+                free(cp);
+                return R_ERR_IO_READ;
+            }
+            blk = (uint32_t)((st.st_size + bs - 1) / bs);
+        }
+        wrbe32(nh, blk + (uint32_t)(alloc / bs));
+        rc = rx_memo_pwrite(dbf, nh, 4, 0);
+        if (rc != R_OK) {
+            free(cp);
+            return rc;
         }
     }
-    uint8_t* block = calloc(1, alloc ? alloc : bs);
+    uint8_t* block = calloc(1, alloc);
     if (!block) {
         free(cp);
         RX_FATAL("out of memory");
     }
-    wrbe32(block, 0); /* type 0 = text */
+    wrbe32(block, 1); /* type 1 = text */
     wrbe32(block + 4, (uint32_t)cn);
     memcpy(block + 8, cp, cn);
     free(cp);
-    off_t off = (off_t)blk * bs;
-    if (pwrite(dbf->memo_fd, block, alloc, off) != (ssize_t)alloc) {
-        free(block);
-        return R_ERR_IO_WRITE;
-    }
+    rc = rx_memo_pwrite(dbf, block, alloc, (int64_t)blk * bs);
     free(block);
-    *blk_out = blk;
-    return R_OK;
+    if (rc == R_OK) {
+        *blk_out = blk;
+    }
+    return rc;
 }

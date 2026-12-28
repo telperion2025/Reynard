@@ -49,6 +49,10 @@ int rx_cmd_txn(rx_ctx* ctx, rx_stmt* s) {
         rc = R_ERR_SYNTAX;
         break;
     }
+    if (rc == R_ERR_LOCK_CONFLICT) {
+        return rx_raise(ctx, rc, s->line, s->col,
+                        "Another user has a transaction open on this table");
+    }
     if (rc != R_OK) {
         return rx_raise(ctx, rc, s->line, s->col, "Transaction failed");
     }

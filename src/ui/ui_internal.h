@@ -49,29 +49,55 @@ enum {
    active title / selected item, cyan Command window, silver dialogs.
    Window borders and the x close button are black on the window's own
    background so windows read as opaque boxes. */
-#define RXA_DESKTOP RXA(RXC_WHITE, RXC_BLUE)
-#define RXA_MENU RXA(RXC_BLACK, RXC_WHITE)
-#define RXA_MENU_HOT RXA(RXC_BWHITE, RXC_WHITE)
-#define RXA_MENU_OPEN RXA(RXC_BLACK, RXC_BCYAN)
-#define RXA_PULL RXA(RXC_BLACK, RXC_WHITE)
-#define RXA_PULL_SEL RXA(RXC_BLACK, RXC_BCYAN)
-#define RXA_PULL_DIS RXA(RXC_GRAY, RXC_WHITE)
-#define RXA_PULL_HOT RXA(RXC_BYELLOW, RXC_WHITE)
-#define RXA_STATUS RXA(RXC_BLACK, RXC_WHITE)
-#define RXA_MSG RXA(RXC_BRED, RXC_WHITE)
-#define RXA_DLG RXA(RXC_BLACK, RXC_WHITE)
-#define RXA_DLG_BORDER RXA(RXC_BLACK, RXC_WHITE)
-#define RXA_DLG_TITLE RXA(RXC_BWHITE, RXC_BLUE)
-#define RXA_CMD RXA(RXC_BLACK, RXC_BCYAN)
-#define RXA_CMD_BORDER RXA(RXC_BLACK, RXC_BCYAN)
-#define RXA_CMD_TITLE RXA(RXC_BLACK, RXC_BCYAN)
+enum {
+    RXS_DESKTOP,
+    RXS_MENU,
+    RXS_MENU_HOT,
+    RXS_MENU_OPEN,
+    RXS_PULL,
+    RXS_PULL_SEL,
+    RXS_PULL_DIS,
+    RXS_PULL_HOT,
+    RXS_STATUS,
+    RXS_MSG,
+    RXS_DLG,
+    RXS_DLG_BORDER,
+    RXS_DLG_TITLE,
+    RXS_CMD,
+    RXS_CMD_BORDER,
+    RXS_CMD_TITLE,
+    RXS_BROWSE,
+    RXS_BROWSE_HDR,
+    RXS_BROWSE_HDR_ACT,
+    RXS_BROWSE_BORDER,
+    RXS_BROWSE_TITLE,
+    RXS_BROWSE_SEL,
+    RXS_COUNT
+};
+extern uint16_t rx_ui_colors[RXS_COUNT]; /* scheme.c; COLOR SCHEME lines change it */
+#define RXA_DESKTOP rx_ui_colors[RXS_DESKTOP]
+#define RXA_MENU rx_ui_colors[RXS_MENU]
+#define RXA_MENU_HOT rx_ui_colors[RXS_MENU_HOT]
+#define RXA_MENU_OPEN rx_ui_colors[RXS_MENU_OPEN]
+#define RXA_PULL rx_ui_colors[RXS_PULL]
+#define RXA_PULL_SEL rx_ui_colors[RXS_PULL_SEL]
+#define RXA_PULL_DIS rx_ui_colors[RXS_PULL_DIS]
+#define RXA_PULL_HOT rx_ui_colors[RXS_PULL_HOT]
+#define RXA_STATUS rx_ui_colors[RXS_STATUS]
+#define RXA_MSG rx_ui_colors[RXS_MSG]
+#define RXA_DLG rx_ui_colors[RXS_DLG]
+#define RXA_DLG_BORDER rx_ui_colors[RXS_DLG_BORDER]
+#define RXA_DLG_TITLE rx_ui_colors[RXS_DLG_TITLE]
+#define RXA_CMD rx_ui_colors[RXS_CMD]
+#define RXA_CMD_BORDER rx_ui_colors[RXS_CMD_BORDER]
+#define RXA_CMD_TITLE rx_ui_colors[RXS_CMD_TITLE]
 /* Browse grid (spec §9.1): blue field area, silver header, black border */
-#define RXA_BROWSE RXA(RXC_WHITE, RXC_BLUE)
-#define RXA_BROWSE_HDR RXA(RXC_BLACK, RXC_WHITE)
-#define RXA_BROWSE_HDR_ACT RXA(RXC_BLACK, RXC_BCYAN)
-#define RXA_BROWSE_BORDER RXA(RXC_BLACK, RXC_BLUE)
-#define RXA_BROWSE_TITLE RXA(RXC_BWHITE, RXC_BLUE)
-#define RXA_BROWSE_SEL RXA(RXC_BLACK, RXC_BYELLOW)
+#define RXA_BROWSE rx_ui_colors[RXS_BROWSE]
+#define RXA_BROWSE_HDR rx_ui_colors[RXS_BROWSE_HDR]
+#define RXA_BROWSE_HDR_ACT rx_ui_colors[RXS_BROWSE_HDR_ACT]
+#define RXA_BROWSE_BORDER rx_ui_colors[RXS_BROWSE_BORDER]
+#define RXA_BROWSE_TITLE rx_ui_colors[RXS_BROWSE_TITLE]
+#define RXA_BROWSE_SEL rx_ui_colors[RXS_BROWSE_SEL]
 
 /* ============================ screen (screen.c) ============================ */
 

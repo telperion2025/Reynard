@@ -4,7 +4,7 @@
 # (macOS CI runners without MacPorts/Homebrew ncurses, minimal containers).
 set -eu
 VER=6.5
-SHA256=136aa573e9062ca929a9c0e9e45d5bcaed6e2bf2d895fb6ee4d7831c17cd9ef2 # ncurses-6.5.tar.gz
+SHA256=136d91bc269a9a5785e5f9e980bc76ab57428f604ce3e5a5a90cebc767971cc6 # ncurses-6.5.tar.gz
 URL="https://ftp.gnu.org/gnu/ncurses/ncurses-$VER.tar.gz"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DEST="$HERE/ncurses"
@@ -26,7 +26,11 @@ else
 fi
 # shellcheck disable=SC2086
 $DL "$URL"
-echo "$SHA256  ncurses-$VER.tar.gz" | sha256sum -c -
+if command -v sha256sum >/dev/null 2>&1; then
+    echo "$SHA256  ncurses-$VER.tar.gz" | sha256sum -c -
+else # macOS, BSD
+    echo "$SHA256  ncurses-$VER.tar.gz" | shasum -a 256 -c -
+fi
 tar xzf "ncurses-$VER.tar.gz"
 mv "ncurses-$VER" "$DEST"
 echo "vendored ncurses $VER -> $DEST"

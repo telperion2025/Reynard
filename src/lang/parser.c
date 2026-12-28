@@ -20,6 +20,7 @@ typedef struct parser {
     size_t n, pos;
     r_err* err;
     int failed;
+    int depth; /**< nesting of expressions and blocks */
     rx_stmt* stmts;
     size_t nstmt, capstmt;
     const char* src; /**< source text (TEXT blocks), may be NULL */
@@ -125,6 +126,47 @@ static int word_logic(parser* p, const char* w, rx_logic* out) {
 }
 
 /* ============================ expressions ============================ */
+
+/* Nesting is limited because parsing, compiling and freeing an expression all
+   recurse; so are chains of one operator, which nest to the left. */
+#define PK_MAX_DEPTH 200
+#define PK_MAX_TERMS 1000
+
+static int pk_too_complex(parser* p) {
+    return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expression or program nested too deeply");
+}
+
+/* one level deeper; the caller undoes a success with p->depth-- */
+static int pk_enter(parser* p) {
+    if (p->depth >= PK_MAX_DEPTH) {
+        return pk_too_complex(p);
+    }
+    p->depth++;
+    return R_OK;
+}
+
+/* On failure nothing stays behind in *out: e, when given, already owns it. */
+static int drop_expr(rx_expr* e, rx_expr** out, int rc) {
+    rx_expr_free(e ? e : *out);
+    *out = NULL;
+    return rc;
+}
+
+/* consume NOT or .NOT. */
+static int skip_not(parser* p) {
+    const char* dw = pk_dot_word(p);
+    if (dw && rx_strcasecmp(dw, "NOT") == 0) {
+        pk_adv(p);
+        pk_adv(p);
+        pk_adv(p);
+        return 1;
+    }
+    if (pk_word_is(p, "NOT")) {
+        pk_adv(p);
+        return 1;
+    }
+    return 0;
+}
 
 static int parse_expr(parser* p, rx_expr** out);
 static int parse_browse(parser* p, rx_stmt* s);
@@ -278,7 +320,8 @@ static int parse_primary(parser* p, rx_expr** out) {
         if (rc != R_OK) {
             return rc;
         }
-        return pk_expect_op(p, OP_RP, "Missing )");
+        rc = pk_expect_op(p, OP_RP, "Missing )");
+        return rc == R_OK ? R_OK : drop_expr(NULL, out, rc);
     }
     const char* dw = pk_dot_word(p);
     if (dw) {
@@ -301,51 +344,32 @@ static int parse_primary(parser* p, rx_expr** out) {
 }
 
 static int parse_unary(parser* p, rx_expr** out) {
-    if (pk_op(p, OP_AMP)) {
+    while (pk_op(p, OP_AMP)) {
         pk_adv(p); /* & : textual macro; the stmt raw span re-parses at exec */
-        return parse_unary(p, out);
     }
-    if (pk_op(p, OP_MINUS) || pk_op(p, OP_PLUS)) {
-        int op = pk_cur(p)->ival;
-        int line = pk_cur(p)->line, col = pk_cur(p)->col;
-        pk_adv(p);
-        rx_expr* e = ex_new(p, EX_UN);
-        e->op = op;
-        e->line = line;
-        e->col = col;
-        if (parse_unary(p, &e->r) != R_OK) {
-            rx_expr_free(e);
-            return R_ERR_SYNTAX;
-        }
-        *out = e;
-        return R_OK;
+    int minus = pk_op(p, OP_MINUS) || pk_op(p, OP_PLUS);
+    rx_tok* t = pk_cur(p);
+    if (!minus && !skip_not(p)) { /* NOT after an operator, as in a = NOT b */
+        return parse_primary(p, out);
     }
-    if (pk_word_is(p, "NOT")) {
+    rx_expr* e = ex_new(p, EX_UN);
+    e->op = OP_NOT_LOGICAL;
+    if (minus) {
+        e->op = t->ival;
+        e->line = t->line;
+        e->col = t->col;
         pk_adv(p);
-        rx_expr* e = ex_new(p, EX_UN);
-        e->op = OP_NOT_LOGICAL;
-        if (parse_unary(p, &e->r) != R_OK) {
-            rx_expr_free(e);
-            return R_ERR_SYNTAX;
-        }
-        *out = e;
-        return R_OK;
     }
-    const char* dw = pk_dot_word(p);
-    if (dw && rx_strcasecmp(dw, "NOT") == 0) {
-        pk_adv(p);
-        pk_adv(p);
-        pk_adv(p);
-        rx_expr* e = ex_new(p, EX_UN);
-        e->op = OP_NOT_LOGICAL;
-        if (parse_unary(p, &e->r) != R_OK) {
-            rx_expr_free(e);
-            return R_ERR_SYNTAX;
-        }
-        *out = e;
-        return R_OK;
+    int rc = pk_enter(p);
+    if (rc == R_OK) {
+        rc = parse_unary(p, &e->r);
+        p->depth--;
     }
-    return parse_primary(p, out);
+    if (rc != R_OK) {
+        return drop_expr(e, out, rc);
+    }
+    *out = e;
+    return R_OK;
 }
 
 static int parse_pow(parser* p, rx_expr** out) {
@@ -358,9 +382,13 @@ static int parse_pow(parser* p, rx_expr** out) {
         rx_expr* e = ex_new(p, EX_BIN);
         e->op = OP_POW;
         e->l = *out;
-        rc = parse_pow(p, &e->r); /* right associative */
+        rc = pk_enter(p);
+        if (rc == R_OK) {
+            rc = parse_pow(p, &e->r); /* right associative */
+            p->depth--;
+        }
         if (rc != R_OK) {
-            return rc;
+            return drop_expr(e, out, rc);
         }
         *out = e;
     }
@@ -372,16 +400,19 @@ static int parse_mul(parser* p, rx_expr** out) {
     if (rc != R_OK) {
         return rc;
     }
+    int terms = 0;
     while (pk_op(p, OP_MUL) || pk_op(p, OP_DIV) || pk_op(p, OP_MOD)) {
         int op = pk_cur(p)->ival;
         pk_adv(p);
+        if (++terms > PK_MAX_TERMS) {
+            return drop_expr(NULL, out, pk_too_complex(p));
+        }
         rx_expr* e = ex_new(p, EX_BIN);
         e->op = op;
         e->l = *out;
         rc = parse_pow(p, &e->r);
         if (rc != R_OK) {
-            rx_expr_free(e);
-            return rc;
+            return drop_expr(e, out, rc);
         }
         *out = e;
     }
@@ -393,16 +424,19 @@ static int parse_add(parser* p, rx_expr** out) {
     if (rc != R_OK) {
         return rc;
     }
+    int terms = 0;
     while (pk_op(p, OP_PLUS) || pk_op(p, OP_MINUS)) {
         int op = pk_cur(p)->ival;
         pk_adv(p);
+        if (++terms > PK_MAX_TERMS) {
+            return drop_expr(NULL, out, pk_too_complex(p));
+        }
         rx_expr* e = ex_new(p, EX_BIN);
         e->op = op;
         e->l = *out;
         rc = parse_mul(p, &e->r);
         if (rc != R_OK) {
-            rx_expr_free(e);
-            return rc;
+            return drop_expr(e, out, rc);
         }
         *out = e;
     }
@@ -425,16 +459,30 @@ static int parse_cmp(parser* p, rx_expr** out) {
         e->l = *out;
         rc = parse_add(p, &e->r);
         if (rc != R_OK) {
-            rx_expr_free(e);
-            return rc;
+            return drop_expr(e, out, rc);
         }
         *out = e;
     }
     return R_OK;
 }
 
+/* NOT binds looser than a comparison: NOT a = b is NOT (a = b) */
 static int parse_not(parser* p, rx_expr** out) {
-    return parse_cmp(p, out); /* NOT handled in parse_unary */
+    if (!skip_not(p)) {
+        return parse_cmp(p, out);
+    }
+    rx_expr* e = ex_new(p, EX_UN);
+    e->op = OP_NOT_LOGICAL;
+    int rc = pk_enter(p);
+    if (rc == R_OK) {
+        rc = parse_not(p, &e->r);
+        p->depth--;
+    }
+    if (rc != R_OK) {
+        return drop_expr(e, out, rc);
+    }
+    *out = e;
+    return R_OK;
 }
 
 static int parse_and(parser* p, rx_expr** out) {
@@ -442,6 +490,7 @@ static int parse_and(parser* p, rx_expr** out) {
     if (rc != R_OK) {
         return rc;
     }
+    int terms = 0;
     for (;;) {
         int is_and = pk_word_is(p, "AND");
         const char* dw = pk_dot_word(p);
@@ -458,13 +507,15 @@ static int parse_and(parser* p, rx_expr** out) {
             pk_adv(p);
             pk_adv(p);
         }
+        if (++terms > PK_MAX_TERMS) {
+            return drop_expr(NULL, out, pk_too_complex(p));
+        }
         rx_expr* e = ex_new(p, EX_BIN);
         e->op = OP_AND_LOGICAL;
         e->l = *out;
         rc = parse_not(p, &e->r);
         if (rc != R_OK) {
-            rx_expr_free(e);
-            return rc;
+            return drop_expr(e, out, rc);
         }
         *out = e;
     }
@@ -476,6 +527,7 @@ static int parse_or(parser* p, rx_expr** out) {
     if (rc != R_OK) {
         return rc;
     }
+    int terms = 0;
     for (;;) {
         int is_or = pk_word_is(p, "OR");
         const char* dw = pk_dot_word(p);
@@ -492,13 +544,15 @@ static int parse_or(parser* p, rx_expr** out) {
             pk_adv(p);
             pk_adv(p);
         }
+        if (++terms > PK_MAX_TERMS) {
+            return drop_expr(NULL, out, pk_too_complex(p));
+        }
         rx_expr* e = ex_new(p, EX_BIN);
         e->op = OP_OR_LOGICAL;
         e->l = *out;
         rc = parse_and(p, &e->r);
         if (rc != R_OK) {
-            rx_expr_free(e);
-            return rc;
+            return drop_expr(e, out, rc);
         }
         *out = e;
     }
@@ -506,7 +560,12 @@ static int parse_or(parser* p, rx_expr** out) {
 }
 
 static int parse_expr(parser* p, rx_expr** out) {
-    return parse_or(p, out);
+    int rc = pk_enter(p);
+    if (rc == R_OK) {
+        rc = parse_or(p, out);
+        p->depth--;
+    }
+    return rc;
 }
 
 /* ============================ statements ============================ */
@@ -1053,7 +1112,7 @@ static int parse_stmt(parser* p);
 
 /* parse statements into block->kids until one of the end words (or EOF when
    eof_ok, or PROCEDURE/FUNCTION when stop_at_proc); end words not consumed */
-/* capture the raw source span of one statement (M5 runtime macro expansion) */
+/* keep the source of a statement that holds a macro (M5 runtime expansion) */
 static void set_raw_span(parser* p, rx_stmt* s, size_t pos0) {
     if (!p->src || s->kind == ST_TEXT || s->raw) {
         return;
@@ -1068,6 +1127,10 @@ static void set_raw_span(parser* p, rx_stmt* s, size_t pos0) {
         }
         memcpy(s->raw, p->src + start, end - start);
         s->raw[end - start] = '\0';
+        if (!rx_macro_present(s->raw, (int)s->kind)) {
+            free(s->raw);
+            s->raw = NULL;
+        }
     }
 }
 
@@ -1693,57 +1756,70 @@ static int parse_sayget(parser* p, rx_stmt* s) {
     return R_OK;
 }
 
-static int parse_stmt(parser* p) {
-    rx_stmt s;
-    memset(&s, 0, sizeof(s));
-    s.line = pk_cur(p)->line;
-    s.col = pk_cur(p)->col;
+static int parse_stmt_into(parser* p, rx_stmt* s) {
+    s->line = pk_cur(p)->line;
+    s->col = pk_cur(p)->col;
 
     /* M5: a line starting with & is a macro line; keep it raw, it is
        expanded and re-parsed at execution time */
     if (pk_op(p, OP_AMP)) {
-        s.kind = ST_EMPTY;
+        s->kind = ST_EMPTY;
         while (!end_of_line(p)) {
             pk_adv(p);
         }
-        return stmt_finish(p, &s);
+        return stmt_finish(p, s);
     }
 
     /* M5 block openers (recursive) */
     if (pk_word_is(p, "IF")) {
-        return parse_if(p, &s);
+        return parse_if(p, s);
     }
     if (pk_word_is(p, "DO")) {
         rx_tok* a = pk_ahead(p, 1);
         if (a->kind == TK_WORD && rx_strcasecmp(a->text, "WHILE") == 0) {
-            return parse_while(p, &s);
+            return parse_while(p, s);
         }
         if (a->kind == TK_WORD && rx_strcasecmp(a->text, "CASE") == 0) {
-            return parse_case(p, &s);
+            return parse_case(p, s);
         }
     }
     if (pk_word_is(p, "FOR")) {
-        return parse_for(p, &s);
+        return parse_for(p, s);
     }
     if (pk_word_is(p, "SCAN")) {
-        return parse_scan(p, &s);
+        return parse_scan(p, s);
     }
     if (pk_word_is(p, "PROCEDURE") || pk_word_is(p, "FUNCTION")) {
-        return parse_proc(p, &s);
+        return parse_proc(p, s);
     }
     if (pk_word_is(p, "TEXT")) {
-        return parse_text(p, &s);
+        return parse_text(p, s);
     }
+
+    /* any other statement with a macro in it: what it says is only known once
+       the macro is expanded, so it is not looked at before that */
+    size_t mpos = p->pos;
+    while (!end_of_line(p) && !pk_op(p, OP_AMP)) {
+        pk_adv(p);
+    }
+    if (pk_op(p, OP_AMP)) {
+        s->kind = ST_EMPTY;
+        while (!end_of_line(p)) {
+            pk_adv(p);
+        }
+        return stmt_finish(p, s);
+    }
+    p->pos = mpos;
 
     /* M7 §9.2: @ SAY/GET statement */
     if (pk_op(p, OP_AT)) {
         pk_adv(p);
-        s.kind = ST_SAYGET;
-        int rc = parse_sayget(p, &s);
+        s->kind = ST_SAYGET;
+        int rc = parse_sayget(p, s);
         if (rc != R_OK) {
             return rc;
         }
-        return stmt_finish(p, &s);
+        return stmt_finish(p, s);
     }
 
     if (pk_op(p, OP_Q)) {
@@ -1752,7 +1828,7 @@ static int parse_stmt(parser* p) {
             qq++;
             pk_adv(p);
         }
-        s.kind = qq >= 2 ? ST_PRINTN : ST_PRINT;
+        s->kind = qq >= 2 ? ST_PRINTN : ST_PRINT;
         if (!end_of_line(p)) {
             for (;;) {
                 rx_expr* e = NULL;
@@ -1760,7 +1836,7 @@ static int parse_stmt(parser* p) {
                 if (rc != R_OK) {
                     return rc;
                 }
-                st_add_expr(&s, e);
+                st_add_expr(s, e);
                 if (pk_op(p, OP_COMMA)) {
                     pk_adv(p);
                     continue;
@@ -1771,7 +1847,7 @@ static int parse_stmt(parser* p) {
         if (!end_of_line(p)) {
             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error");
         }
-        return stmt_finish(p, &s);
+        return stmt_finish(p, s);
     }
 
     if (pk_cur(p)->kind == TK_WORD) {
@@ -1781,7 +1857,7 @@ static int parse_stmt(parser* p) {
             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Ambiguous command abbreviation");
         }
         if (km > 0) {
-            s.kind = kind;
+            s->kind = kind;
             pk_adv(p);
             int rc = R_OK;
             switch (kind) {
@@ -1835,13 +1911,13 @@ static int parse_stmt(parser* p) {
                             return rc;
                         }
                     }
-                    st_add_expr(&s, e);
+                    st_add_expr(s, e);
                 }
                 while (!end_of_line(p)) {
                     if (pk_word_is(p, "IN")) {
                         pk_adv(p);
                         if (pk_cur(p)->kind == TK_WORD || pk_cur(p)->kind == TK_NUM) {
-                            st_add_clause(&s, "IN", pk_cur(p)->text, NULL);
+                            st_add_clause(s, "IN", pk_cur(p)->text, NULL);
                             pk_adv(p);
                         } else {
                             rx_expr* e = NULL;
@@ -1849,18 +1925,18 @@ static int parse_stmt(parser* p) {
                             if (rc != R_OK) {
                                 return rc;
                             }
-                            st_add_clause(&s, "IN", "", e);
+                            st_add_clause(s, "IN", "", e);
                         }
                     } else if (pk_word_is(p, "ALIAS")) {
                         pk_adv(p);
                         if (pk_cur(p)->kind != TK_WORD) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected alias");
                         }
-                        st_add_clause(&s, "ALIAS", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "ALIAS", pk_cur(p)->text, NULL);
                         pk_adv(p);
                     } else if (pk_word_is(p, "AGAIN") || pk_word_is(p, "EXCLUSIVE") ||
                                pk_word_is(p, "SHARED") || pk_word_is(p, "NOUPDATE")) {
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                     } else if (pk_word_is(p, "INDEX")) {
                         /* USE t INDEX f1 [, f2 ...] [ORDER e] (M6 §8.4) */
@@ -1868,7 +1944,7 @@ static int parse_stmt(parser* p) {
                         static const char* istop[] = {"ORDER", "ASCENDING", "DESCENDING", NULL};
                         for (;;) {
                             char* path = parse_path_until(p, istop);
-                            st_add_clause(&s, "IDXFILE", path, NULL);
+                            st_add_clause(s, "IDXFILE", path, NULL);
                             free(path);
                             if (pk_op(p, OP_COMMA)) {
                                 pk_adv(p);
@@ -1885,19 +1961,19 @@ static int parse_stmt(parser* p) {
                                 return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                                "Expected tag name in USE ORDER");
                             }
-                            st_add_clause(&s, "ORDER", pk_cur(p)->text, NULL);
+                            st_add_clause(s, "ORDER", pk_cur(p)->text, NULL);
                             pk_adv(p);
                             if (pk_word_is(p, "OF")) {
                                 pk_adv(p);
                                 static const char* ostop[] = {"ASCENDING", "DESCENDING", NULL};
                                 char* path = parse_path_until(p, ostop);
-                                st_add_clause(&s, "OF", path, NULL);
+                                st_add_clause(s, "OF", path, NULL);
                                 free(path);
                             }
                         } else if (end_of_line(p)) {
-                            st_add_clause(&s, "ORDER", "0", NULL);
+                            st_add_clause(s, "ORDER", "0", NULL);
                         } else if (pk_cur(p)->kind == TK_WORD || pk_cur(p)->kind == TK_NUM) {
-                            st_add_clause(&s, "ORDER", pk_cur(p)->text, NULL);
+                            st_add_clause(s, "ORDER", pk_cur(p)->text, NULL);
                             pk_adv(p);
                         } else {
                             rx_expr* e = NULL;
@@ -1905,10 +1981,10 @@ static int parse_stmt(parser* p) {
                             if (rc != R_OK) {
                                 return rc;
                             }
-                            st_add_clause(&s, "ORDER", "", e);
+                            st_add_clause(s, "ORDER", "", e);
                         }
                     } else if (pk_word_is(p, "ASCENDING") || pk_word_is(p, "DESCENDING")) {
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                     } else {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in USE");
@@ -1917,24 +1993,24 @@ static int parse_stmt(parser* p) {
                 break;
             case ST_CLOSE:
                 while (!end_of_line(p)) {
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                 }
                 break;
             case ST_SELECT:
                 if (end_of_line(p)) {
-                    return pk_fail(p, s.line, s.col, "SELECT requires an argument");
+                    return pk_fail(p, s->line, s->col, "SELECT requires an argument");
                 }
                 if (pk_cur(p)->kind == TK_WORD && !pk_op_ahead_is(p, 1, OP_LP) &&
                     !pk_op_ahead_is(p, 1, OP_EQ)) {
                     /* bare word: alias name or area number as text */
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                 } else {
                     rx_expr* e = NULL;
                     rc = parse_expr(p, &e);
                     if (rc == R_OK) {
-                        st_add_expr(&s, e);
+                        st_add_expr(s, e);
                     }
                     if (rc != R_OK) {
                         return rc;
@@ -1946,13 +2022,13 @@ static int parse_stmt(parser* p) {
                 break;
             case ST_LIST:
             case ST_DISPLAY: {
-                rc = parse_scope_fw(p, &s);
+                rc = parse_scope_fw(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
                 while (!end_of_line(p)) {
                     if (pk_word_is(p, "OFF")) {
-                        st_add_str(&s, "OFF");
+                        st_add_str(s, "OFF");
                         pk_adv(p);
                     } else if (pk_word_is(p, "TO")) {
                         /* LIST/DISPLAY ... TO FILE f (M10 7.1) */
@@ -1960,19 +2036,19 @@ static int parse_stmt(parser* p) {
                         if (pk_word_is(p, "FILE")) {
                             pk_adv(p);
                             char* fp = parse_path_until(p, NULL);
-                            st_add_clause(&s, "TOFILE", fp, NULL);
+                            st_add_clause(s, "TOFILE", fp, NULL);
                             free(fp);
                         } else if (pk_word_is(p, "PRINTER")) {
-                            st_add_clause(&s, "TOPRINTER", "", NULL);
+                            st_add_clause(s, "TOPRINTER", "", NULL);
                             pk_adv(p);
                         } else {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected FILE or PRINTER after TO");
                         }
                     } else if (pk_word_is(p, "NOCONSOLE")) {
-                        st_add_clause(&s, "NOCONSOLE", "1", NULL);
+                        st_add_clause(s, "NOCONSOLE", "1", NULL);
                         pk_adv(p);
-                    } else if (parse_fields(p, &s)) {
+                    } else if (parse_fields(p, s)) {
                         /* FIELDS clause consumed */
                     } else {
                         skip_to_eol(p); /* unknown clauses tolerated for now */
@@ -1983,10 +2059,10 @@ static int parse_stmt(parser* p) {
             }
             case ST_GO:
                 if (pk_word_is(p, "TOP")) {
-                    st_add_clause(&s, "TARGET", "TOP", NULL);
+                    st_add_clause(s, "TARGET", "TOP", NULL);
                     pk_adv(p);
                 } else if (pk_word_is(p, "BOTTOM")) {
-                    st_add_clause(&s, "TARGET", "BOTTOM", NULL);
+                    st_add_clause(s, "TARGET", "BOTTOM", NULL);
                     pk_adv(p);
                 } else if (pk_word_is(p, "RECORD")) {
                     pk_adv(p);
@@ -1995,14 +2071,14 @@ static int parse_stmt(parser* p) {
                     if (rc != R_OK) {
                         return rc;
                     }
-                    st_add_clause(&s, "TARGET", "RECORD", e);
+                    st_add_clause(s, "TARGET", "RECORD", e);
                 } else {
                     rx_expr* e = NULL;
                     rc = parse_expr(p, &e);
                     if (rc != R_OK) {
                         return rc;
                     }
-                    st_add_clause(&s, "TARGET", "EXPR", e);
+                    st_add_clause(s, "TARGET", "EXPR", e);
                 }
                 if (!end_of_line(p)) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in GO");
@@ -2015,7 +2091,7 @@ static int parse_stmt(parser* p) {
                     if (rc != R_OK) {
                         return rc;
                     }
-                    st_add_expr(&s, e);
+                    st_add_expr(s, e);
                 }
                 if (!end_of_line(p)) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in SKIP");
@@ -2027,7 +2103,7 @@ static int parse_stmt(parser* p) {
                 if (rc != R_OK) {
                     return rc;
                 }
-                st_add_expr(&s, e);
+                st_add_expr(s, e);
                 if (!pk_word_is(p, "TO")) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected TO");
                 }
@@ -2036,7 +2112,7 @@ static int parse_stmt(parser* p) {
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected variable");
                     }
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                     if (pk_op(p, OP_COMMA)) {
                         pk_adv(p);
@@ -2065,7 +2141,7 @@ static int parse_stmt(parser* p) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected an alias after INTO");
                         }
-                        st_add_clause(&s, "REL_OFF", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "REL_OFF", pk_cur(p)->text, NULL);
                         pk_adv(p);
                         if (!end_of_line(p)) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
@@ -2077,7 +2153,7 @@ static int parse_stmt(parser* p) {
                         pk_adv(p);
                     }
                     if (end_of_line(p)) {
-                        st_add_clause(&s, "REL_CLEAR", "", NULL);
+                        st_add_clause(s, "REL_CLEAR", "", NULL);
                         break;
                     }
                     for (;;) {
@@ -2101,8 +2177,8 @@ static int parse_stmt(parser* p) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected an alias after INTO");
                         }
-                        st_add_clause(&s, "REL", pk_cur(p)->text, e);
-                        s.clauses[s.nclause - 1].text = etext;
+                        st_add_clause(s, "REL", pk_cur(p)->text, e);
+                        s->clauses[s->nclause - 1].text = etext;
                         pk_adv(p);
                         if (pk_op(p, OP_COMMA)) {
                             pk_adv(p);
@@ -2111,7 +2187,7 @@ static int parse_stmt(parser* p) {
                         break;
                     }
                     if (pk_word_is(p, "ADDITIVE")) {
-                        st_add_clause(&s, "REL_ADD", "1", NULL);
+                        st_add_clause(s, "REL_ADD", "1", NULL);
                         pk_adv(p);
                     }
                     if (!end_of_line(p)) {
@@ -2129,7 +2205,7 @@ static int parse_stmt(parser* p) {
                     }
                     pk_adv(p);
                     if (end_of_line(p)) {
-                        st_add_clause(&s, "SKIP_CLEAR", "", NULL);
+                        st_add_clause(s, "SKIP_CLEAR", "", NULL);
                         break;
                     }
                     for (;;) {
@@ -2137,7 +2213,7 @@ static int parse_stmt(parser* p) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected an alias in SET SKIP TO");
                         }
-                        st_add_clause(&s, "SKIP", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "SKIP", pk_cur(p)->text, NULL);
                         pk_adv(p);
                         if (pk_op(p, OP_COMMA)) {
                             pk_adv(p);
@@ -2161,12 +2237,12 @@ static int parse_stmt(parser* p) {
                     }
                     pk_adv(p);
                     if (end_of_line(p)) {
-                        st_add_clause(&s, "IDX_CLEAR", "", NULL);
+                        st_add_clause(s, "IDX_CLEAR", "", NULL);
                     } else {
                         static const char* stop[] = {"ADDITIVE", NULL};
                         for (;;) {
                             char* path = parse_path_until(p, stop);
-                            st_add_clause(&s, "IDX", path, NULL);
+                            st_add_clause(s, "IDX", path, NULL);
                             free(path);
                             if (pk_op(p, OP_COMMA)) {
                                 pk_adv(p);
@@ -2175,7 +2251,7 @@ static int parse_stmt(parser* p) {
                             break;
                         }
                         if (pk_word_is(p, "ADDITIVE")) {
-                            st_add_clause(&s, "IDX_ADD", "1", NULL);
+                            st_add_clause(s, "IDX_ADD", "1", NULL);
                             pk_adv(p);
                         }
                     }
@@ -2192,7 +2268,7 @@ static int parse_stmt(parser* p) {
                         pk_adv(p);
                     }
                     if (end_of_line(p)) {
-                        st_add_clause(&s, "ORD_CLEAR", "", NULL); /* natural order */
+                        st_add_clause(s, "ORD_CLEAR", "", NULL); /* natural order */
                         break;
                     }
                     if (pk_word_is(p, "TAG")) {
@@ -2201,17 +2277,17 @@ static int parse_stmt(parser* p) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected tag name after SET ORDER TAG");
                         }
-                        st_add_clause(&s, "ORD_TAG", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "ORD_TAG", pk_cur(p)->text, NULL);
                         pk_adv(p);
                         if (pk_word_is(p, "OF")) {
                             pk_adv(p);
                             static const char* stop[] = {"ASCENDING", "DESCENDING", NULL};
                             char* path = parse_path_until(p, stop);
-                            st_add_clause(&s, "OF", path, NULL);
+                            st_add_clause(s, "OF", path, NULL);
                             free(path);
                         }
                     } else if (pk_cur(p)->kind == TK_WORD || pk_cur(p)->kind == TK_NUM) {
-                        st_add_clause(&s, "ORD_NUM", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "ORD_NUM", pk_cur(p)->text, NULL);
                         pk_adv(p);
                     } else {
                         size_t e0 = cur_off(p);
@@ -2220,11 +2296,11 @@ static int parse_stmt(parser* p) {
                         if (rc != R_OK) {
                             return rc;
                         }
-                        st_add_clause(&s, "ORD_EXPR", "", e);
-                        s.clauses[s.nclause - 1].text = capture_src(p, e0, cur_off(p));
+                        st_add_clause(s, "ORD_EXPR", "", e);
+                        s->clauses[s->nclause - 1].text = capture_src(p, e0, cur_off(p));
                     }
                     if (pk_word_is(p, "ASCENDING") || pk_word_is(p, "DESCENDING")) {
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                     }
                     if (!end_of_line(p)) {
@@ -2239,19 +2315,19 @@ static int parse_stmt(parser* p) {
                        parse_path_until instead of the generic word loop */
                     char optw[16];
                     snprintf(optw, sizeof(optw), "%s", pk_cur(p)->text);
-                    st_add_str(&s, optw);
+                    st_add_str(s, optw);
                     pk_adv(p);
                     if (pk_word_is(p, "TO")) {
                         pk_adv(p);
-                        st_add_str(&s, "TO");
+                        st_add_str(s, "TO");
                         if (!end_of_line(p)) {
                             char* path = parse_path_until(p, NULL);
-                            st_add_str(&s, path);
+                            st_add_str(s, path);
                             free(path);
                         }
                     } else {
                         while (!end_of_line(p)) {
-                            st_add_str(&s, pk_cur(p)->text);
+                            st_add_str(s, pk_cur(p)->text);
                             pk_adv(p);
                         }
                     }
@@ -2270,7 +2346,7 @@ static int parse_stmt(parser* p) {
                     }
                     pk_adv(p);
                     if (end_of_line(p)) {
-                        st_add_clause(&s, "FILTER", "", NULL); /* clear the filter */
+                        st_add_clause(s, "FILTER", "", NULL); /* clear the filter */
                     } else {
                         size_t f0 = cur_off(p);
                         rx_expr* e = NULL;
@@ -2278,8 +2354,9 @@ static int parse_stmt(parser* p) {
                         if (rc != R_OK) {
                             return rc;
                         }
-                        st_add_clause(&s, "FILTER", "", e);
-                        s.auxtext = capture_src(p, f0, cur_off(p)); /* FILTER() text (M6) */
+                        st_add_clause(s, "FILTER", "", e);
+                        free(s->auxtext);                            /* the last of two counts */
+                        s->auxtext = capture_src(p, f0, cur_off(p)); /* FILTER() text (M6) */
                     }
                     if (!end_of_line(p)) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
@@ -2292,15 +2369,15 @@ static int parse_stmt(parser* p) {
                     if (t->kind == TK_STR) {
                         char buf[1100];
                         snprintf(buf, sizeof(buf), "\"%s\"", t->text);
-                        st_add_str(&s, buf);
+                        st_add_str(s, buf);
                     } else {
-                        st_add_str(&s, t->text);
+                        st_add_str(s, t->text);
                     }
                     pk_adv(p);
                 }
                 break;
             case ST_BROWSE: {
-                int brc = parse_browse(p, &s);
+                int brc = parse_browse(p, s);
                 if (brc != R_OK) {
                     return brc;
                 }
@@ -2310,8 +2387,8 @@ static int parse_stmt(parser* p) {
             case ST_CLEAR:
                 if (pk_word_is(p, "GETS") || pk_word_is(p, "READ")) {
                     /* CLEAR GETS / CLEAR READ [ALL] (M7 §9.2) */
-                    s.kind = ST_READ;
-                    rc = parse_read_clauses(p, &s);
+                    s->kind = ST_READ;
+                    rc = parse_read_clauses(p, s);
                     if (rc != R_OK) {
                         return rc;
                     }
@@ -2319,7 +2396,7 @@ static int parse_stmt(parser* p) {
                 }
                 /* fall through to plain CLEAR */
                 while (!end_of_line(p)) {
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                 }
                 break;
@@ -2328,20 +2405,20 @@ static int parse_stmt(parser* p) {
             case ST_ZAP:
             case ST_UNLOCK:
                 while (!end_of_line(p)) {
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                 }
                 break;
             case ST_APPEND: {
                 if (pk_word_is(p, "BLANK")) {
-                    st_add_str(&s, "BLANK");
+                    st_add_str(s, "BLANK");
                     pk_adv(p);
                 } else if (pk_word_is(p, "FROM")) {
                     pk_adv(p);
                     static const char* stop[] = {"TYPE", "SDF",    "DELIMITED",
                                                  "WITH", "FIELDS", NULL};
                     char* path = parse_path_until(p, stop);
-                    st_add_str(&s, path);
+                    st_add_str(s, path);
                     free(path);
                     while (!end_of_line(p)) {
                         if (pk_word_is(p, "TYPE")) {
@@ -2350,10 +2427,10 @@ static int parse_stmt(parser* p) {
                                 return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                                "Expected SDF or DELIMITED");
                             }
-                            st_add_clause(&s, "TYPE", pk_cur(p)->text, NULL);
+                            st_add_clause(s, "TYPE", pk_cur(p)->text, NULL);
                             pk_adv(p);
                         } else if (pk_word_is(p, "SDF") || pk_word_is(p, "DELIMITED")) {
-                            st_add_clause(&s, "TYPE", pk_cur(p)->text, NULL);
+                            st_add_clause(s, "TYPE", pk_cur(p)->text, NULL);
                             pk_adv(p);
                         } else if (pk_word_is(p, "WITH")) {
                             pk_adv(p);
@@ -2361,9 +2438,9 @@ static int parse_stmt(parser* p) {
                                 return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                                "Expected delimiter in WITH");
                             }
-                            st_add_clause(&s, "WITH", pk_cur(p)->text, NULL);
+                            st_add_clause(s, "WITH", pk_cur(p)->text, NULL);
                             pk_adv(p);
-                        } else if (parse_fields(p, &s)) {
+                        } else if (parse_fields(p, s)) {
                             /* FIELDS clause consumed */
                         } else {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
@@ -2371,13 +2448,13 @@ static int parse_stmt(parser* p) {
                         }
                     }
                 } else {
-                    st_add_str(&s, "APPEND"); /* bare APPEND: interactive at M3+ */
+                    st_add_str(s, "APPEND"); /* bare APPEND: interactive at M3+ */
                     skip_to_eol(p);
                 }
                 break;
             }
             case ST_REPLACE: {
-                rc = parse_scope_fw(p, &s);
+                rc = parse_scope_fw(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
@@ -2409,7 +2486,7 @@ static int parse_stmt(parser* p) {
                     if (rc != R_OK) {
                         return rc;
                     }
-                    st_add_clause(&s, "REPL", fname, e);
+                    st_add_clause(s, "REPL", fname, e);
                     npairs++;
                     if (pk_op(p, OP_COMMA)) {
                         pk_adv(p);
@@ -2418,7 +2495,7 @@ static int parse_stmt(parser* p) {
                     break;
                 }
                 if (!npairs) {
-                    return pk_fail(p, s.line, s.col, "REPLACE requires field WITH expression");
+                    return pk_fail(p, s->line, s->col, "REPLACE requires field WITH expression");
                 }
                 if (!end_of_line(p)) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in REPLACE");
@@ -2427,7 +2504,7 @@ static int parse_stmt(parser* p) {
             }
             case ST_DELETE:
             case ST_RECALL:
-                rc = parse_scope_fw(p, &s);
+                rc = parse_scope_fw(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
@@ -2436,7 +2513,7 @@ static int parse_stmt(parser* p) {
                 }
                 break;
             case ST_LOCATE:
-                rc = parse_scope_fw(p, &s);
+                rc = parse_scope_fw(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
@@ -2460,29 +2537,29 @@ static int parse_stmt(parser* p) {
                 if (rc != R_OK) {
                     return rc;
                 }
-                st_add_expr(&s, e);
-                s.keytext = capture_src(p, k0, cur_off(p));
+                st_add_expr(s, e);
+                s->keytext = capture_src(p, k0, cur_off(p));
                 static const char* tstop[] = {"FOR",     "UNIQUE",   "DESCENDING", "ADDITIVE",
                                               "COMPACT", "EVALUATE", NULL};
                 if (pk_word_is(p, "TO")) {
                     pk_adv(p);
                     char* path = parse_path_until(p, tstop);
-                    st_add_str(&s, "TO");
-                    st_add_str(&s, path);
+                    st_add_str(s, "TO");
+                    st_add_str(s, path);
                     free(path);
                 } else if (pk_word_is(p, "TAG")) {
                     pk_adv(p);
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected tag name");
                     }
-                    st_add_str(&s, "TAG");
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, "TAG");
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                     if (pk_word_is(p, "OF")) {
                         pk_adv(p);
                         char* path = parse_path_until(p, tstop);
-                        st_add_str(&s, "OF");
-                        st_add_str(&s, path);
+                        st_add_str(s, "OF");
+                        st_add_str(s, path);
                         free(path);
                     }
                 } else {
@@ -2498,12 +2575,13 @@ static int parse_stmt(parser* p) {
                         if (rc != R_OK) {
                             return rc;
                         }
-                        st_add_clause(&s, "FOR", "", fe);
-                        s.auxtext = capture_src(p, f0, cur_off(p));
+                        st_add_clause(s, "FOR", "", fe);
+                        free(s->auxtext); /* the last of two counts */
+                        s->auxtext = capture_src(p, f0, cur_off(p));
                     } else if (pk_word_is(p, "UNIQUE") || pk_word_is(p, "DESCENDING") ||
                                pk_word_is(p, "ADDITIVE") || pk_word_is(p, "COMPACT") ||
                                pk_word_is(p, "EVALUATE")) {
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                     } else {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
@@ -2514,14 +2592,14 @@ static int parse_stmt(parser* p) {
             }
             case ST_SEEK: {
                 if (end_of_line(p)) {
-                    return pk_fail(p, s.line, s.col, "SEEK requires an expression");
+                    return pk_fail(p, s->line, s->col, "SEEK requires an expression");
                 }
                 rx_expr* e = NULL;
                 rc = parse_expr(p, &e);
                 if (rc != R_OK) {
                     return rc;
                 }
-                st_add_expr(&s, e);
+                st_add_expr(s, e);
                 if (!end_of_line(p)) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in SEEK");
                 }
@@ -2532,11 +2610,11 @@ static int parse_stmt(parser* p) {
                 break;
             /* ---------------- M7 §7.1 aggregates ---------------- */
             case ST_COUNT:
-                rc = parse_scope_fw(p, &s);
+                rc = parse_scope_fw(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
-                rc = parse_to_target(p, &s);
+                rc = parse_to_target(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
@@ -2546,7 +2624,7 @@ static int parse_stmt(parser* p) {
                 break;
             case ST_SUM:
             case ST_AVERAGE:
-                parse_scope(p, &s);
+                parse_scope(p, s);
                 /* optional expr list before FOR/WHILE/TO */
                 while (!end_of_line(p) && !pk_word_is(p, "FOR") && !pk_word_is(p, "WHILE") &&
                        !pk_word_is(p, "TO")) {
@@ -2555,18 +2633,18 @@ static int parse_stmt(parser* p) {
                     if (rc != R_OK) {
                         return rc;
                     }
-                    st_add_expr(&s, e);
+                    st_add_expr(s, e);
                     if (pk_op(p, OP_COMMA)) {
                         pk_adv(p);
                         continue;
                     }
                     break;
                 }
-                rc = parse_fw_tail(p, &s);
+                rc = parse_fw_tail(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
-                rc = parse_to_target(p, &s);
+                rc = parse_to_target(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
@@ -2576,8 +2654,8 @@ static int parse_stmt(parser* p) {
                 }
                 break;
             case ST_CALCULATE:
-                parse_scope(p, &s);
-                rc = parse_fw_tail(p, &s);
+                parse_scope(p, s);
+                rc = parse_fw_tail(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
@@ -2608,14 +2686,14 @@ static int parse_stmt(parser* p) {
                         }
                         pk_adv(p);
                     }
-                    st_add_clause(&s, "CALC", fn, e);
+                    st_add_clause(s, "CALC", fn, e);
                     if (pk_op(p, OP_COMMA)) {
                         pk_adv(p);
                         continue;
                     }
                     break;
                 }
-                rc = parse_to_target(p, &s);
+                rc = parse_to_target(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
@@ -2632,7 +2710,7 @@ static int parse_stmt(parser* p) {
                 pk_adv(p);
                 static const char* onstop[] = {"ON", NULL};
                 char* path = parse_path_until(p, onstop);
-                st_add_clause(&s, "TO", path, NULL);
+                st_add_clause(s, "TO", path, NULL);
                 free(path);
                 if (!pk_word_is(p, "ON")) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
@@ -2651,14 +2729,15 @@ static int parse_stmt(parser* p) {
                     if (pk_op(p, OP_DIV)) { /* /A /C /D */
                         pk_adv(p);
                         if (pk_cur(p)->kind == TK_WORD) {
-                            snprintf(flag, sizeof(flag), "/%c",
-                                     toupper((unsigned char)pk_cur(p)->text[0]));
+                            /* /DC = descending, ignoring case */
+                            snprintf(flag, sizeof(flag), "/%.6s", pk_cur(p)->text);
+                            rx_strtoupper(flag);
                             pk_adv(p);
                         }
                     }
                     char* fl = rx_strdup(flag);
-                    st_add_clause(&s, "SORTFLD", fld, NULL);
-                    s.clauses[s.nclause - 1].text = fl;
+                    st_add_clause(s, "SORTFLD", fld, NULL);
+                    s->clauses[s->nclause - 1].text = fl;
                     if (pk_op(p, OP_COMMA)) {
                         pk_adv(p);
                         continue;
@@ -2666,14 +2745,14 @@ static int parse_stmt(parser* p) {
                     break;
                 }
                 if (pk_word_is(p, "ASCENDING") || pk_word_is(p, "DESCENDING")) {
-                    st_add_clause(&s, pk_cur(p)->text, "", NULL);
+                    st_add_clause(s, pk_cur(p)->text, "", NULL);
                     pk_adv(p);
                 }
-                rc = parse_scope_fw(p, &s);
+                rc = parse_scope_fw(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
-                parse_fields(p, &s);
+                parse_fields(p, s);
                 if (!end_of_line(p)) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in SORT");
                 }
@@ -2687,7 +2766,7 @@ static int parse_stmt(parser* p) {
                 pk_adv(p);
                 static const char* onstop2[] = {"ON", NULL};
                 char* path = parse_path_until(p, onstop2);
-                st_add_clause(&s, "TO", path, NULL);
+                st_add_clause(s, "TO", path, NULL);
                 free(path);
                 if (!pk_word_is(p, "ON")) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
@@ -2699,9 +2778,9 @@ static int parse_stmt(parser* p) {
                 if (rc != R_OK) {
                     return rc;
                 }
-                st_add_expr(&s, e);
-                parse_fields(p, &s);
-                rc = parse_scope_fw(p, &s);
+                st_add_expr(s, e);
+                parse_fields(p, s);
+                rc = parse_scope_fw(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
@@ -2713,11 +2792,11 @@ static int parse_stmt(parser* p) {
             case ST_SCATTER:
                 while (!end_of_line(p)) {
                     if (pk_word_is(p, "FIELDS")) {
-                        if (parse_fields(p, &s) < 0) {
+                        if (parse_fields(p, s) < 0) {
                             return R_ERR_SYNTAX;
                         }
                     } else if (pk_word_is(p, "MEMO")) {
-                        st_add_clause(&s, "MEMO", "", NULL);
+                        st_add_clause(s, "MEMO", "", NULL);
                         pk_adv(p);
                     } else {
                         break;
@@ -2731,13 +2810,13 @@ static int parse_stmt(parser* p) {
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected array name");
                     }
-                    st_add_clause(&s, "TOARRAY", pk_cur(p)->text, NULL);
+                    st_add_clause(s, "TOARRAY", pk_cur(p)->text, NULL);
                     pk_adv(p);
                 } else if (pk_word_is(p, "MEMVAR")) {
-                    st_add_clause(&s, "MEMVAR", "", NULL);
+                    st_add_clause(s, "MEMVAR", "", NULL);
                     pk_adv(p);
                     if (pk_word_is(p, "BLANK")) {
-                        st_add_clause(&s, "BLANK", "", NULL);
+                        st_add_clause(s, "BLANK", "", NULL);
                         pk_adv(p);
                     }
                 } else {
@@ -2757,10 +2836,10 @@ static int parse_stmt(parser* p) {
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected array name");
                     }
-                    st_add_clause(&s, "FROMARRAY", pk_cur(p)->text, NULL);
+                    st_add_clause(s, "FROMARRAY", pk_cur(p)->text, NULL);
                     pk_adv(p);
                 } else if (pk_word_is(p, "MEMVAR")) {
-                    st_add_clause(&s, "MEMVAR", "", NULL);
+                    st_add_clause(s, "MEMVAR", "", NULL);
                     pk_adv(p);
                 } else {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
@@ -2768,11 +2847,11 @@ static int parse_stmt(parser* p) {
                 }
                 while (!end_of_line(p)) {
                     if (pk_word_is(p, "FIELDS")) {
-                        if (parse_fields(p, &s) < 0) {
+                        if (parse_fields(p, s) < 0) {
                             return R_ERR_SYNTAX;
                         }
                     } else if (pk_word_is(p, "MEMO")) {
-                        st_add_clause(&s, "MEMO", "", NULL);
+                        st_add_clause(s, "MEMO", "", NULL);
                         pk_adv(p);
                     } else {
                         break;
@@ -2783,29 +2862,29 @@ static int parse_stmt(parser* p) {
                 }
                 break;
             case ST_READ:
-                rc = parse_read_clauses(p, &s);
+                rc = parse_read_clauses(p, s);
                 if (rc != R_OK) {
                     return rc;
                 }
                 break;
             case ST_MODIFY_SCREEN:
             case ST_GENERATE_SCREEN: {
-                if (s.kind == ST_MODIFY_SCREEN && pk_word_is(p, "REPORT")) {
-                    s.kind = ST_MODIFY_REPORT;
-                } else if (s.kind == ST_MODIFY_SCREEN && pk_word_is(p, "LABEL")) {
-                    s.kind = ST_MODIFY_LABEL;
+                if (s->kind == ST_MODIFY_SCREEN && pk_word_is(p, "REPORT")) {
+                    s->kind = ST_MODIFY_REPORT;
+                } else if (s->kind == ST_MODIFY_SCREEN && pk_word_is(p, "LABEL")) {
+                    s->kind = ST_MODIFY_LABEL;
                 } else if (!pk_word_is(p, "SCREEN")) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                    "Expected SCREEN/REPORT/LABEL");
                 }
                 pk_adv(p);
                 char* nm = parse_path_until(p, (const char*[]){"TO", NULL});
-                st_add_str(&s, nm);
+                st_add_str(s, nm);
                 free(nm);
                 if (pk_word_is(p, "TO")) {
                     pk_adv(p);
                     char* tp = parse_path_until(p, NULL);
-                    st_add_str(&s, tp);
+                    st_add_str(s, tp);
                     free(tp);
                 }
                 if (!end_of_line(p)) {
@@ -2825,7 +2904,7 @@ static int parse_stmt(parser* p) {
                     "SAMPLE",      "TO",     "HEADING", "RANGE",   "ALL",       "REST",
                     "NEXT",        "RECORD", "FOR",     "WHILE",   NULL};
                 char* nm = parse_path_until(p, rstop);
-                st_add_str(&s, nm);
+                st_add_str(s, nm);
                 free(nm);
                 /* clauses in any order: flags, TO, HEADING, RANGE, scope, FOR/WHILE */
                 for (;;) {
@@ -2835,23 +2914,23 @@ static int parse_stmt(parser* p) {
                     if (pk_word_is(p, "ENVIRONMENT") || pk_word_is(p, "PLAIN") ||
                         pk_word_is(p, "SUMMARY") || pk_word_is(p, "NOEJECT") ||
                         pk_word_is(p, "NOCONSOLE") || pk_word_is(p, "PDSETUP") ||
-                        (s.kind == ST_LABEL_FORM && pk_word_is(p, "SAMPLE"))) {
-                        st_add_clause(&s, pk_cur(p)->text, "", NULL);
+                        (s->kind == ST_LABEL_FORM && pk_word_is(p, "SAMPLE"))) {
+                        st_add_clause(s, pk_cur(p)->text, "", NULL);
                         pk_adv(p);
                         continue;
                     }
                     if (pk_word_is(p, "TO")) {
                         pk_adv(p);
                         if (pk_word_is(p, "PRINTER")) {
-                            st_add_clause(&s, "TOPRINTER", "", NULL);
+                            st_add_clause(s, "TOPRINTER", "", NULL);
                             pk_adv(p);
                         } else if (pk_word_is(p, "PREVIEW")) {
-                            st_add_clause(&s, "TOPREVIEW", "", NULL);
+                            st_add_clause(s, "TOPREVIEW", "", NULL);
                             pk_adv(p);
                         } else if (pk_word_is(p, "FILE")) {
                             pk_adv(p);
                             char* fp = parse_path_until(p, rstop);
-                            st_add_clause(&s, "TOFILE", fp, NULL);
+                            st_add_clause(s, "TOFILE", fp, NULL);
                             free(fp);
                         } else {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
@@ -2866,7 +2945,7 @@ static int parse_stmt(parser* p) {
                         if (rc != R_OK) {
                             return rc;
                         }
-                        st_add_clause(&s, "HEADING", "", e);
+                        st_add_clause(s, "HEADING", "", e);
                         continue;
                     }
                     if (pk_word_is(p, "RANGE")) {
@@ -2876,20 +2955,20 @@ static int parse_stmt(parser* p) {
                         if (rc != R_OK) {
                             return rc;
                         }
-                        st_add_clause(&s, "RANGE", "", a);
+                        st_add_clause(s, "RANGE", "", a);
                         if (pk_op(p, OP_COMMA)) {
                             pk_adv(p);
                             rc = parse_expr(p, &b);
                             if (rc != R_OK) {
                                 return rc;
                             }
-                            st_add_clause(&s, "RANGE2", "", b);
+                            st_add_clause(s, "RANGE2", "", b);
                         }
                         continue;
                     }
                     if (pk_word_is(p, "ALL") || pk_word_is(p, "REST") || pk_word_is(p, "NEXT") ||
                         pk_word_is(p, "RECORD")) {
-                        parse_scope(p, &s);
+                        parse_scope(p, s);
                         continue;
                     }
                     if (pk_word_is(p, "FOR") || pk_word_is(p, "WHILE")) {
@@ -2900,7 +2979,7 @@ static int parse_stmt(parser* p) {
                         if (rc != R_OK) {
                             return rc;
                         }
-                        st_add_clause(&s, key, "", e);
+                        st_add_clause(s, key, "", e);
                         continue;
                     }
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
@@ -2910,7 +2989,7 @@ static int parse_stmt(parser* p) {
             }
             case ST_COPY: {
                 if (pk_word_is(p, "STRUCTURE")) {
-                    st_add_str(&s, "STRUCTURE");
+                    st_add_str(s, "STRUCTURE");
                     pk_adv(p);
                 }
                 if (!pk_word_is(p, "TO")) {
@@ -2921,14 +3000,14 @@ static int parse_stmt(parser* p) {
                                              "FOR",    "WHILE",    "TYPE", "SDF",  "DELIMITED",
                                              "WITH",   "EXTENDED", NULL};
                 char* path = parse_path_until(p, stop);
-                st_add_str(&s, path);
+                st_add_str(s, path);
                 free(path);
                 while (!end_of_line(p)) {
-                    if (parse_fields(p, &s)) {
+                    if (parse_fields(p, s)) {
                         continue;
                     }
                     if (pk_word_is(p, "EXTENDED")) {
-                        st_add_str(&s, "EXTENDED");
+                        st_add_str(s, "EXTENDED");
                         pk_adv(p);
                         continue;
                     }
@@ -2938,12 +3017,12 @@ static int parse_stmt(parser* p) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected SDF or DELIMITED");
                         }
-                        st_add_clause(&s, "TYPE", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "TYPE", pk_cur(p)->text, NULL);
                         pk_adv(p);
                         continue;
                     }
                     if (pk_word_is(p, "SDF") || pk_word_is(p, "DELIMITED")) {
-                        st_add_clause(&s, "TYPE", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "TYPE", pk_cur(p)->text, NULL);
                         pk_adv(p);
                         continue;
                     }
@@ -2953,13 +3032,13 @@ static int parse_stmt(parser* p) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected delimiter in WITH");
                         }
-                        st_add_clause(&s, "WITH", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "WITH", pk_cur(p)->text, NULL);
                         pk_adv(p);
                         continue;
                     }
                     if (pk_word_is(p, "ALL") || pk_word_is(p, "REST") || pk_word_is(p, "NEXT") ||
                         pk_word_is(p, "RECORD") || pk_word_is(p, "FOR") || pk_word_is(p, "WHILE")) {
-                        rc = parse_scope_fw(p, &s);
+                        rc = parse_scope_fw(p, s);
                         if (rc != R_OK) {
                             return rc;
                         }
@@ -2972,27 +3051,27 @@ static int parse_stmt(parser* p) {
             case ST_CREATE: {
                 if (pk_word_is(p, "SCREEN") || pk_word_is(p, "REPORT") || pk_word_is(p, "LABEL")) {
                     if (pk_word_is(p, "SCREEN")) {
-                        s.kind = ST_CREATE_SCREEN;
+                        s->kind = ST_CREATE_SCREEN;
                     } else if (pk_word_is(p, "REPORT")) {
-                        s.kind = ST_CREATE_REPORT;
+                        s->kind = ST_CREATE_REPORT;
                     } else {
-                        s.kind = ST_CREATE_LABEL;
+                        s->kind = ST_CREATE_LABEL;
                     }
                     pk_adv(p);
                     char* nm = parse_path_until(p, NULL);
-                    st_add_str(&s, nm);
+                    st_add_str(s, nm);
                     free(nm);
                     skip_to_eol(p);
                     break;
                 }
                 static const char* stop[] = {"FROM", NULL};
                 char* path = parse_path_until(p, stop);
-                st_add_str(&s, path);
+                st_add_str(s, path);
                 free(path);
                 if (pk_word_is(p, "FROM")) {
                     pk_adv(p);
                     char* p2 = parse_path_until(p, NULL);
-                    st_add_str(&s, p2);
+                    st_add_str(s, p2);
                     free(p2);
                 }
                 if (!end_of_line(p)) {
@@ -3002,7 +3081,7 @@ static int parse_stmt(parser* p) {
             }
             case ST_TYPE: {
                 char* path = parse_path_until(p, NULL);
-                st_add_str(&s, path);
+                st_add_str(s, path);
                 free(path);
                 skip_to_eol(p); /* TO PRINT etc. at their milestone */
                 break;
@@ -3014,20 +3093,20 @@ static int parse_stmt(parser* p) {
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected menu name");
                     }
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                     if (pk_word_is(p, "BAR")) {
-                        st_add_clause(&s, "BAR", "1", NULL);
+                        st_add_clause(s, "BAR", "1", NULL);
                         pk_adv(p);
                     }
                     skip_to_eol(p);
                 } else if (pk_word_is(p, "PAD")) {
-                    s.kind = ST_DEFINE_PAD;
+                    s->kind = ST_DEFINE_PAD;
                     pk_adv(p);
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected pad name");
                     }
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                     if (!pk_word_is(p, "OF")) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected OF");
@@ -3036,39 +3115,39 @@ static int parse_stmt(parser* p) {
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected menu name");
                     }
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                     if (pk_word_is(p, "PROMPT")) {
                         pk_adv(p);
                         if (pk_cur(p)->kind == TK_STR || pk_cur(p)->kind == TK_WORD) {
-                            st_add_str(&s, pk_cur(p)->text);
+                            st_add_str(s, pk_cur(p)->text);
                             pk_adv(p);
                         }
                     }
                     if (pk_word_is(p, "KEY")) {
                         pk_adv(p);
                         if (pk_cur(p)->kind == TK_WORD || pk_is(p, TK_STR)) {
-                            st_add_clause(&s, "KEY", pk_cur(p)->text, NULL);
+                            st_add_clause(s, "KEY", pk_cur(p)->text, NULL);
                             pk_adv(p);
                         }
                     }
                     skip_to_eol(p);
                 } else if (pk_word_is(p, "POPUP")) {
-                    s.kind = ST_DEFINE_POPUP;
+                    s->kind = ST_DEFINE_POPUP;
                     pk_adv(p);
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected popup name");
                     }
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                     skip_to_eol(p);
                 } else if (pk_word_is(p, "BAR")) {
-                    s.kind = ST_DEFINE_BAR;
+                    s->kind = ST_DEFINE_BAR;
                     pk_adv(p);
                     if (pk_cur(p)->kind != TK_WORD && !pk_is(p, TK_NUM)) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected bar number");
                     }
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                     if (!pk_word_is(p, "OF")) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected OF");
@@ -3077,12 +3156,12 @@ static int parse_stmt(parser* p) {
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected popup name");
                     }
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                     if (pk_word_is(p, "PROMPT")) {
                         pk_adv(p);
                         if (pk_cur(p)->kind == TK_STR || pk_cur(p)->kind == TK_WORD) {
-                            st_add_str(&s, pk_cur(p)->text);
+                            st_add_str(s, pk_cur(p)->text);
                             pk_adv(p);
                         }
                     }
@@ -3110,12 +3189,12 @@ static int parse_stmt(parser* p) {
                 if (pk_cur(p)->kind != TK_WORD) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected menu name");
                 }
-                st_add_str(&s, pk_cur(p)->text);
+                st_add_str(s, pk_cur(p)->text);
                 pk_adv(p);
                 if (pk_word_is(p, "PAD")) {
                     pk_adv(p);
                     if (pk_cur(p)->kind == TK_WORD) {
-                        st_add_clause(&s, "PAD", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "PAD", pk_cur(p)->text, NULL);
                         pk_adv(p);
                     }
                 }
@@ -3126,7 +3205,7 @@ static int parse_stmt(parser* p) {
                 if (pk_word_is(p, "MENU")) {
                     pk_adv(p);
                     if (pk_cur(p)->kind == TK_WORD) {
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                     }
                 }
@@ -3140,12 +3219,12 @@ static int parse_stmt(parser* p) {
                 if (pk_cur(p)->kind != TK_WORD) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected project name");
                 }
-                st_add_str(&s, pk_cur(p)->text);
+                st_add_str(s, pk_cur(p)->text);
                 pk_adv(p);
                 if (pk_word_is(p, "FROM")) {
                     pk_adv(p);
                     char* fp = parse_path_until(p, NULL);
-                    st_add_str(&s, fp);
+                    st_add_str(s, fp);
                     free(fp);
                 }
                 skip_to_eol(p);
@@ -3153,7 +3232,7 @@ static int parse_stmt(parser* p) {
             }
             case ST_ENDMARK:
                 if (pk_word_is(p, "TRANSACTION")) {
-                    s.kind = ST_COMMIT_TXN;
+                    s->kind = ST_COMMIT_TXN;
                     pk_adv(p);
                     skip_to_eol(p);
                     break;
@@ -3164,14 +3243,14 @@ static int parse_stmt(parser* p) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                    "Expected procedure name after DO");
                 }
-                snprintf(s.target, sizeof(s.target), "%s", pk_cur(p)->text);
+                snprintf(s->target, sizeof(s->target), "%s", pk_cur(p)->text);
                 pk_adv(p);
                 if (pk_op(p, OP_DOT) && pk_ahead(p, 1)->kind == TK_WORD) {
                     /* file name with extension: DO foo.prg (case preserved:
                        find_proc() uppercases for the procedure lookup, the
                        file fallback needs the on-disk case) */
-                    size_t tl = strlen(s.target);
-                    snprintf(s.target + tl, sizeof(s.target) - tl, ".%s", pk_ahead(p, 1)->text);
+                    size_t tl = strlen(s->target);
+                    snprintf(s->target + tl, sizeof(s->target) - tl, ".%s", pk_ahead(p, 1)->text);
                     pk_adv(p);
                     pk_adv(p);
                 }
@@ -3183,7 +3262,7 @@ static int parse_stmt(parser* p) {
                         if (rc != R_OK) {
                             return rc;
                         }
-                        st_add_expr(&s, e);
+                        st_add_expr(s, e);
                         if (pk_op(p, OP_COMMA)) {
                             pk_adv(p);
                             continue;
@@ -3202,7 +3281,7 @@ static int parse_stmt(parser* p) {
                     if (rc != R_OK) {
                         return rc;
                     }
-                    st_add_expr(&s, e);
+                    st_add_expr(s, e);
                 }
                 if (!end_of_line(p)) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in RETURN");
@@ -3220,14 +3299,14 @@ static int parse_stmt(parser* p) {
                 /* LPARAMETERS (by-reference) vs PARAMETERS: look at the keyword
                    token just consumed */
                 if (p->pos > 0 && rx_strcasecmp(p->toks[p->pos - 1].text, "LPARAMETERS") == 0) {
-                    st_add_clause(&s, "LPAR", "1", NULL);
+                    st_add_clause(s, "LPAR", "1", NULL);
                 }
                 for (;;) {
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                        "Expected parameter name");
                     }
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                     if (pk_op(p, OP_COMMA)) {
                         pk_adv(p);
@@ -3245,12 +3324,12 @@ static int parse_stmt(parser* p) {
             case ST_PUBLIC: {
                 if (pk_word_is(p, "ALL")) {
                     pk_adv(p);
-                    st_add_clause(&s, "ALL", "", NULL);
+                    st_add_clause(s, "ALL", "", NULL);
                     if (pk_word_is(p, "LIKE") || pk_word_is(p, "EXCEPT")) {
-                        st_add_clause(&s, "ALL", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "ALL", pk_cur(p)->text, NULL);
                         pk_adv(p);
                         if (pk_cur(p)->kind == TK_STR || pk_cur(p)->kind == TK_WORD) {
-                            st_add_clause(&s, "PATTERN", pk_cur(p)->text, NULL);
+                            st_add_clause(s, "PATTERN", pk_cur(p)->text, NULL);
                             pk_adv(p);
                         }
                     }
@@ -3260,7 +3339,7 @@ static int parse_stmt(parser* p) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected variable name");
                         }
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                         if (pk_op(p, OP_COMMA)) {
                             pk_adv(p);
@@ -3276,10 +3355,10 @@ static int parse_stmt(parser* p) {
             }
             case ST_RELEASE:
                 if (pk_word_is(p, "MENU")) {
-                    s.kind = ST_RELEASE_MENU;
+                    s->kind = ST_RELEASE_MENU;
                     pk_adv(p);
                     if (pk_cur(p)->kind == TK_WORD) {
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                     }
                     if (pk_word_is(p, "EXTENDED")) {
@@ -3296,12 +3375,12 @@ static int parse_stmt(parser* p) {
                 }
                 if (pk_word_is(p, "ALL")) {
                     pk_adv(p);
-                    st_add_clause(&s, "ALL", "", NULL);
+                    st_add_clause(s, "ALL", "", NULL);
                     if (pk_word_is(p, "LIKE") || pk_word_is(p, "EXCEPT")) {
-                        st_add_clause(&s, "ALL", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "ALL", pk_cur(p)->text, NULL);
                         pk_adv(p);
                         if (pk_cur(p)->kind == TK_STR || pk_cur(p)->kind == TK_WORD) {
-                            st_add_clause(&s, "PATTERN", pk_cur(p)->text, NULL);
+                            st_add_clause(s, "PATTERN", pk_cur(p)->text, NULL);
                             pk_adv(p);
                         }
                     }
@@ -3311,7 +3390,7 @@ static int parse_stmt(parser* p) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected variable name");
                         }
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                         if (pk_op(p, OP_COMMA)) {
                             pk_adv(p);
@@ -3328,12 +3407,12 @@ static int parse_stmt(parser* p) {
                 /* ON ERROR|ESCAPE [DO proc] | ON KEY LABEL key [DO proc]
                    | ON PAD p OF m cmd | ON SELECTION PAD p OF m cmd / BAR n OF p cmd / ALL cmd */
                 if (pk_word_is(p, "PAD")) {
-                    s.kind = ST_ON_PAD;
+                    s->kind = ST_ON_PAD;
                     pk_adv(p);
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected pad name");
                     }
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
                     if (!pk_word_is(p, "OF")) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected OF");
@@ -3342,22 +3421,22 @@ static int parse_stmt(parser* p) {
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected menu name");
                     }
-                    st_add_str(&s, pk_cur(p)->text);
+                    st_add_str(s, pk_cur(p)->text);
                     pk_adv(p);
-                    parse_cmd_rest(p, &s);
+                    parse_cmd_rest(p, s);
                     break;
                 }
                 if (pk_word_is(p, "SELECTION")) {
-                    s.kind = ST_ON_SELECTION;
+                    s->kind = ST_ON_SELECTION;
                     pk_adv(p);
                     if (pk_word_is(p, "PAD") || pk_word_is(p, "BAR")) {
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                         if (pk_cur(p)->kind != TK_WORD && !pk_is(p, TK_NUM)) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected name/number");
                         }
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                         if (!pk_word_is(p, "OF")) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected OF");
@@ -3367,18 +3446,18 @@ static int parse_stmt(parser* p) {
                             return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                            "Expected menu name");
                         }
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                     } else if (pk_word_is(p, "ALL")) {
-                        st_add_str(&s, "ALL");
-                        st_add_str(&s, "");
-                        st_add_str(&s, "");
+                        st_add_str(s, "ALL");
+                        st_add_str(s, "");
+                        st_add_str(s, "");
                         pk_adv(p);
                     } else {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                        "Expected PAD, BAR or ALL");
                     }
-                    parse_cmd_rest(p, &s);
+                    parse_cmd_rest(p, s);
                     break;
                 }
                 if (pk_word_is(p, "KEY")) {
@@ -3389,26 +3468,26 @@ static int parse_stmt(parser* p) {
                     }
                     pk_adv(p);
                     if (pk_cur(p)->kind == TK_WORD || pk_is(p, TK_STR)) {
-                        st_add_clause(&s, "KEYLABEL", pk_cur(p)->text, NULL);
+                        st_add_clause(s, "KEYLABEL", pk_cur(p)->text, NULL);
                         pk_adv(p);
                     }
                     if (pk_word_is(p, "DO")) {
                         pk_adv(p);
                         if (pk_cur(p)->kind == TK_WORD) {
-                            st_add_str(&s, pk_cur(p)->text);
+                            st_add_str(s, pk_cur(p)->text);
                             pk_adv(p);
                         }
                     } else if (!end_of_line(p)) {
                         /* ON KEY LABEL F1 <cmd> — raw command tail (M9 9.7) */
-                        parse_cmd_rest(p, &s);
+                        parse_cmd_rest(p, s);
                     }
                 } else if (pk_word_is(p, "ERROR") || pk_word_is(p, "ESCAPE")) {
-                    st_add_clause(&s, pk_cur(p)->text, "1", NULL);
+                    st_add_clause(s, pk_cur(p)->text, "1", NULL);
                     pk_adv(p);
                     if (pk_word_is(p, "DO")) {
                         pk_adv(p);
                         if (pk_cur(p)->kind == TK_WORD) {
-                            st_add_str(&s, pk_cur(p)->text);
+                            st_add_str(s, pk_cur(p)->text);
                             pk_adv(p);
                         }
                     }
@@ -3422,7 +3501,7 @@ static int parse_stmt(parser* p) {
                 break;
             case ST_WAIT:
                 if (pk_word_is(p, "WINDOW")) {
-                    st_add_clause(&s, "WINDOW", "1", NULL);
+                    st_add_clause(s, "WINDOW", "1", NULL);
                     pk_adv(p);
                 }
                 if (pk_word_is(p, "NOWAIT") || pk_word_is(p, "CLEAR")) {
@@ -3430,7 +3509,7 @@ static int parse_stmt(parser* p) {
                 }
                 if (!end_of_line(p)) {
                     if (pk_is(p, TK_STR)) {
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                     } else {
                         rx_expr* e = NULL;
@@ -3438,7 +3517,7 @@ static int parse_stmt(parser* p) {
                         if (rc != R_OK) {
                             return rc;
                         }
-                        st_add_expr(&s, e);
+                        st_add_expr(s, e);
                     }
                 }
                 if (pk_word_is(p, "TIMEOUT")) {
@@ -3448,7 +3527,7 @@ static int parse_stmt(parser* p) {
                     if (rc != R_OK) {
                         return rc;
                     }
-                    st_add_clause(&s, "TIMEOUT", "", e);
+                    st_add_clause(s, "TIMEOUT", "", e);
                 }
                 if (!end_of_line(p)) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in WAIT");
@@ -3459,7 +3538,7 @@ static int parse_stmt(parser* p) {
                 /* [prompt] TO var */
                 if (!pk_word_is(p, "TO")) {
                     if (pk_is(p, TK_STR)) {
-                        st_add_str(&s, pk_cur(p)->text);
+                        st_add_str(s, pk_cur(p)->text);
                         pk_adv(p);
                     } else {
                         rx_expr* e = NULL;
@@ -3467,7 +3546,7 @@ static int parse_stmt(parser* p) {
                         if (rc != R_OK) {
                             return rc;
                         }
-                        st_add_expr(&s, e);
+                        st_add_expr(s, e);
                     }
                     if (pk_word_is(p, "TO")) {
                         pk_adv(p);
@@ -3479,8 +3558,8 @@ static int parse_stmt(parser* p) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                    "Expected variable after TO");
                 }
-                snprintf(s.target, sizeof(s.target), "%s", pk_cur(p)->text);
-                for (char* c = s.target; *c; c++) {
+                snprintf(s->target, sizeof(s->target), "%s", pk_cur(p)->text);
+                for (char* c = s->target; *c; c++) {
                     *c = (char)toupper((unsigned char)*c);
                 }
                 pk_adv(p);
@@ -3534,7 +3613,7 @@ static int parse_stmt(parser* p) {
                                        "Expected ] in DIMENSION");
                     }
                     pk_adv(p);
-                    st_add_kid(&s, kid);
+                    st_add_kid(s, kid);
                     if (pk_op(p, OP_COMMA)) {
                         pk_adv(p);
                         continue;
@@ -3548,13 +3627,13 @@ static int parse_stmt(parser* p) {
             default:
                 break;
             }
-            return stmt_finish(p, &s);
+            return stmt_finish(p, s);
         }
         /* array element assignment: WORD [i, j] = expr */
         if (pk_cur(p)->kind == TK_WORD && pk_op_ahead_is(p, 1, OP_LB)) {
-            s.kind = ST_ASSIGN;
-            snprintf(s.target, sizeof(s.target), "%s", pk_cur(p)->text);
-            for (char* c = s.target; *c; c++) {
+            s->kind = ST_ASSIGN;
+            snprintf(s->target, sizeof(s->target), "%s", pk_cur(p)->text);
+            for (char* c = s->target; *c; c++) {
                 *c = (char)toupper((unsigned char)*c);
             }
             pk_adv(p);
@@ -3565,8 +3644,8 @@ static int parse_stmt(parser* p) {
                 if (rc2 != R_OK) {
                     return rc2;
                 }
-                st_add_expr(&s, e);
-                s.nidx++;
+                st_add_expr(s, e);
+                s->nidx++;
                 if (pk_op(p, OP_COMMA)) {
                     pk_adv(p);
                     continue;
@@ -3588,17 +3667,17 @@ static int parse_stmt(parser* p) {
             if (rc3 != R_OK) {
                 return rc3;
             }
-            st_add_expr(&s, v);
+            st_add_expr(s, v);
             if (!end_of_line(p)) {
                 return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error");
             }
-            return stmt_finish(p, &s);
+            return stmt_finish(p, s);
         }
         /* assignment: WORD = expr  (or m.var = expr) */
         if (pk_op_ahead_is(p, 1, OP_EQ)) {
-            s.kind = ST_ASSIGN;
-            snprintf(s.target, sizeof(s.target), "%s", pk_cur(p)->text);
-            for (char* c = s.target; *c; c++) {
+            s->kind = ST_ASSIGN;
+            snprintf(s->target, sizeof(s->target), "%s", pk_cur(p)->text);
+            for (char* c = s->target; *c; c++) {
                 *c = (char)toupper((unsigned char)*c);
             }
             pk_adv(p);
@@ -3608,17 +3687,17 @@ static int parse_stmt(parser* p) {
             if (rc != R_OK) {
                 return rc;
             }
-            st_add_expr(&s, e);
+            st_add_expr(s, e);
             if (!end_of_line(p)) {
                 return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error");
             }
-            return stmt_finish(p, &s);
+            return stmt_finish(p, s);
         }
         if (pk_op_ahead_is(p, 1, OP_DOT) && pk_ahead(p, 2)->kind == TK_WORD &&
             pk_op_ahead_is(p, 3, OP_EQ)) {
-            s.kind = ST_ASSIGN;
-            snprintf(s.target, sizeof(s.target), "%s.%s", pk_cur(p)->text, pk_ahead(p, 2)->text);
-            for (char* c = s.target; *c; c++) {
+            s->kind = ST_ASSIGN;
+            snprintf(s->target, sizeof(s->target), "%s.%s", pk_cur(p)->text, pk_ahead(p, 2)->text);
+            for (char* c = s->target; *c; c++) {
                 *c = (char)toupper((unsigned char)*c);
             }
             pk_adv(p);
@@ -3630,26 +3709,40 @@ static int parse_stmt(parser* p) {
             if (rc != R_OK) {
                 return rc;
             }
-            st_add_expr(&s, e);
+            st_add_expr(s, e);
             if (!end_of_line(p)) {
                 return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error");
             }
-            return stmt_finish(p, &s);
+            return stmt_finish(p, s);
         }
     }
 
     /* expression statement (any leading token kind: 2+3*4, "hi", f(x), ...) */
-    s.kind = ST_EXPR;
+    s->kind = ST_EXPR;
     rx_expr* e = NULL;
     int rc = parse_expr(p, &e);
     if (rc != R_OK) {
         return rc;
     }
-    st_add_expr(&s, e);
+    st_add_expr(s, e);
     if (!end_of_line(p)) {
         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error");
     }
-    return stmt_finish(p, &s);
+    return stmt_finish(p, s);
+}
+
+static int parse_stmt(parser* p) {
+    rx_stmt s;
+    memset(&s, 0, sizeof(s));
+    int rc = pk_enter(p);
+    if (rc == R_OK) {
+        rc = parse_stmt_into(p, &s);
+        p->depth--;
+    }
+    if (rc != R_OK) {
+        rx_stmt_free(&s); /* on success it now belongs to the parser */
+    }
+    return rc;
 }
 
 /* BROWSE clause grammar (spec §9.1, M4):
@@ -3722,8 +3815,10 @@ static int parse_colon_opt(parser* p, char opt, rx_bcol* col, rx_expr** valid_ou
             return rc;
         }
         if (col) {
+            rx_expr_free(col->valid); /* :V given twice: the last one counts */
             col->valid = v;
         } else if (valid_out) {
+            rx_expr_free(*valid_out);
             *valid_out = v;
         } else {
             rx_expr_free(v);
@@ -3775,6 +3870,8 @@ static int parse_browse(parser* p, rx_stmt* s) {
                     col.e = e;
                     snprintf(col.header, sizeof(col.header), "Expr");
                 }
+                st_add_bcol(s, &col); /* s owns the expressions from here on */
+                rx_bcol* c = &s->bcols[s->nbcols - 1];
                 while (pk_op(p, OP_COLON)) {
                     pk_adv(p);
                     rx_tok* o = pk_cur(p);
@@ -3783,12 +3880,11 @@ static int parse_browse(parser* p, rx_stmt* s) {
                     }
                     char opt = (char)toupper((unsigned char)o->text[0]);
                     pk_adv(p);
-                    rc = parse_colon_opt(p, opt, &col, NULL, col.verr, sizeof(col.verr));
+                    rc = parse_colon_opt(p, opt, c, NULL, c->verr, sizeof(c->verr));
                     if (rc != R_OK) {
                         return rc;
                     }
                 }
-                st_add_bcol(s, &col);
                 if (pk_op(p, OP_COMMA)) {
                     pk_adv(p);
                     continue;

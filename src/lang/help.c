@@ -113,6 +113,7 @@ static int help_goto(rx_ctx* ctx, size_t idx, rx_dbf** out) {
 }
 
 int rx_help_topic(rx_ctx* ctx, size_t idx, char* out, size_t outsz) {
+    out[0] = '\0'; /* an empty memo sets nothing below */
     rx_dbf* d;
     int rc = help_goto(ctx, idx, &d);
     if (rc != R_OK) {
@@ -155,6 +156,7 @@ int rx_help_body(rx_ctx* ctx, size_t idx, struct strbuf* out) {
 }
 
 int rx_help_seealso(rx_ctx* ctx, size_t idx, char* out, size_t outsz) {
+    out[0] = '\0'; /* an empty memo sets nothing below */
     rx_dbf* d;
     int rc = help_goto(ctx, idx, &d);
     if (rc != R_OK) {
@@ -162,7 +164,6 @@ int rx_help_seealso(rx_ctx* ctx, size_t idx, char* out, size_t outsz) {
     }
     int fi = fld_index(d, "SEEALSO");
     if (fi < 0) {
-        out[0] = '\0';
         return R_OK;
     }
     rval v;
@@ -176,6 +177,7 @@ int rx_help_seealso(rx_ctx* ctx, size_t idx, char* out, size_t outsz) {
 }
 
 int rx_help_keywords(rx_ctx* ctx, size_t idx, char* out, size_t outsz) {
+    out[0] = '\0'; /* an empty memo sets nothing below */
     rx_dbf* d;
     int rc = help_goto(ctx, idx, &d);
     if (rc != R_OK) {
@@ -183,7 +185,6 @@ int rx_help_keywords(rx_ctx* ctx, size_t idx, char* out, size_t outsz) {
     }
     int fi = fld_index(d, "KEYWORDS");
     if (fi < 0) {
-        out[0] = '\0';
         return R_OK;
     }
     rval v;

@@ -100,6 +100,15 @@ static int f_round(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
     return R_OK;
 }
 
+/* the result takes the sign of the divisor: MOD(-7, 3) = 2 */
+double rx_mod(double a, double b) {
+    double r = fmod(a, b);
+    if (r == 0) {
+        return 0; /* not -0 */
+    }
+    return (r < 0) != (b < 0) ? r + b : r;
+}
+
 static int f_mod(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* err) {
     if (f_argc(err, argc, 2, "MOD") != 0) {
         return err->code;
@@ -115,7 +124,7 @@ static int f_mod(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* err
         snprintf(err->msg, sizeof(err->msg), "MOD() division by zero");
         return err->code;
     }
-    f_num(c, out, fmod(a, b));
+    f_num(c, out, rx_mod(a, b));
     return R_OK;
 }
 

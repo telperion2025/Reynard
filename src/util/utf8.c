@@ -73,6 +73,64 @@ size_t utf8_length(const char* s, size_t n) {
     return count;
 }
 
+size_t utf8_offset(const char* s, size_t n, size_t k) {
+    size_t i = 0;
+    uint32_t cp;
+    while (k-- > 0 && i < n) {
+        i += utf8_decode(s + i, n - i, &cp);
+    }
+    return i;
+}
+
+/* Letters whose case pair encodes in the same number of bytes: Latin-1,
+   Latin Extended-A, Greek and Cyrillic, which covers the DOS and Windows code
+   pages FoxPro tables use. */
+static uint32_t cp_case(uint32_t c, int up) {
+    uint32_t lo = up ? c : 0, hi = up ? 0 : c;
+    if (c < 0x80) {
+        return up ? (c >= 'a' && c <= 'z' ? c - 32 : c) : (c >= 'A' && c <= 'Z' ? c + 32 : c);
+    }
+    if ((lo >= 0xE0 && lo <= 0xFE && lo != 0xF7) || (lo >= 0x3B1 && lo <= 0x3C9 && lo != 0x3C2) ||
+        (lo >= 0x430 && lo <= 0x44F)) {
+        return c - 0x20;
+    }
+    if ((hi >= 0xC0 && hi <= 0xDE && hi != 0xD7) || (hi >= 0x391 && hi <= 0x3A9 && hi != 0x3A2) ||
+        (hi >= 0x410 && hi <= 0x42F)) {
+        return c + 0x20;
+    }
+    if (lo >= 0x450 && lo <= 0x45F) {
+        return c - 0x50;
+    }
+    if (hi >= 0x400 && hi <= 0x40F) {
+        return c + 0x50;
+    }
+    if (c >= 0x100 && c <= 0x17E && c != 0x130 && c != 0x131 && c != 0x138 && c != 0x149 &&
+        c != 0x178) {
+        /* neighbours: capitals are even, but odd in these two stretches */
+        int odd = (c >= 0x139 && c <= 0x148) || c >= 0x179;
+        int is_upper = ((c & 1) != 0) == odd;
+        return up == is_upper ? c : up ? c - 1 : c + 1;
+    }
+    return c;
+}
+
+void utf8_setcase(char* s, size_t n, int up) {
+    for (size_t i = 0; i < n;) {
+        uint32_t cp;
+        size_t used = utf8_decode(s + i, n - i, &cp);
+        uint32_t t = cp_case(cp, up);
+        if (t != cp) {
+            utf8_encode(t, s + i);
+        }
+        i += used;
+    }
+}
+
+int utf8_is_letter(uint32_t cp) {
+    return cp_case(cp, 1) != cp || cp_case(cp, 0) != cp || cp == 0xDF || cp == 0xFF || cp == 0xAA ||
+           cp == 0xBA;
+}
+
 int utf8_cp_width(uint32_t cp) {
     /* Combining diacriticals and zero-width joiners are width 0. */
     if (cp >= 0x0300 && cp <= 0x036F) {

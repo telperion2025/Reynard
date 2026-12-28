@@ -80,7 +80,52 @@ static void sweep_closed(rx_ui* ui) {
     }
 }
 
+/* ON KEY LABEL (and "F12 = ..." lines in reynard.cfg): run the command bound
+   to a key instead of its usual action. Returns 1 when there was one. */
+static int run_bound_key(rx_ui* ui, const rkey* k) {
+    static const char* const names[] = {
+        "ENTER",      "ESC",  "TAB", "BACKTAB", "BACKSPACE", "UPARROW", "DNARROW", "LEFTARROW",
+        "RIGHTARROW", "HOME", "END", "PGUP",    "PGDN",      "INS",     "DEL"};
+    char name[16];
+    if (ui->ctx->non_key == 0) {
+        return 0;
+    }
+    if (k->sym >= RXK_F1 && k->sym <= RXK_F12) {
+        snprintf(name, sizeof(name), "%sF%d",
+                 (k->mods & RXK_MOD_CTRL)    ? "CTRL+"
+                 : (k->mods & RXK_MOD_ALT)   ? "ALT+"
+                 : (k->mods & RXK_MOD_SHIFT) ? "SHIFT+"
+                                             : "",
+                 k->sym - RXK_F1 + 1);
+    } else if (k->sym >= RXK_ENTER && k->sym <= RXK_DEL) {
+        snprintf(name, sizeof(name), "%s", names[k->sym - RXK_ENTER]);
+    } else if (k->sym > RXK_CTL(0) && k->sym <= RXK_CTL(26)) {
+        snprintf(name, sizeof(name), "CTRL+%c", 'A' + (k->sym - RXK_CTL(0)) - 1);
+    } else if (k->sym >= RXK_ALT('A') && k->sym <= RXK_ALT('Z')) {
+        snprintf(name, sizeof(name), "ALT+%c", 'A' + (k->sym - RXK_ALT('A')));
+    } else {
+        return 0;
+    }
+    const char* cmd = rx_on_key_cmd(ui->ctx, name);
+    if (!cmd) {
+        return 0;
+    }
+    char copy[256]; /* the command may rebind the key while it runs */
+    snprintf(copy, sizeof(copy), "%s", cmd);
+    char where[32];
+    snprintf(where, sizeof(where), "<onkey %s>", name);
+    rx_run_source(ui->ctx, copy, where);
+    ui->ctx->abort = 0; /* as in the Command window: an error ends here */
+    ui->ctx->err.code = R_OK;
+    ui->ctx->err_printed = 0;
+    ui->dirty = 1;
+    return 1;
+}
+
 static void handle_key(rx_ui* ui, const rkey* k) {
+    if (run_bound_key(ui, k)) {
+        return;
+    }
     if (ui->menu_open >= 0 || ui->menu_kb) {
         if (menubar_key(ui, k)) {
             return;
@@ -103,13 +148,6 @@ static void handle_key(rx_ui* ui, const rkey* k) {
         return;
     }
     if (k->sym == RXK_F1) {
-        /* M9 9.7: ON KEY LABEL F1 <cmd> overrides the built-in help browser */
-        const char* cmd = rx_on_key_cmd(ui->ctx, "F1");
-        if (cmd) {
-            rx_run_source(ui->ctx, cmd, "<onkey F1>");
-            ui->dirty = 1;
-            return;
-        }
         dlg_help(ui);
         return;
     }
@@ -311,7 +349,9 @@ int rx_ui_run(rx_ctx* ctx, const term_backend* tb) {
             active = 1;
             break;
         case EV_MOUSE:
-            handle_mouse(&ui, &ev.u.m);
+            if (ctx->set.mouse) { /* SET MOUSE OFF */
+                handle_mouse(&ui, &ev.u.m);
+            }
             active = 1;
             break;
         default:

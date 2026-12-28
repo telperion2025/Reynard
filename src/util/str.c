@@ -16,6 +16,17 @@
 
 #include "util/util.h"
 
+int rx_file_readable(const char* path) {
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    int ok = fstat(fd, &st) == 0 && !S_ISDIR(st.st_mode);
+    close(fd);
+    return ok;
+}
+
 int rstr_dup(r_str* dst, const char* utf8, size_t n) {
     char* copy = malloc(n + 1);
     if (!copy) {
@@ -63,6 +74,17 @@ int rx_strcasecmp(const char* a, const char* b) {
         b++;
     }
     return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+int rx_strncasecmp(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        int ca = tolower((unsigned char)a[i]);
+        int cb = tolower((unsigned char)b[i]);
+        if (ca != cb || ca == 0) {
+            return ca - cb;
+        }
+    }
+    return 0;
 }
 
 void rx_strtoupper(char* s) {

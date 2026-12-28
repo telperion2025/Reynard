@@ -496,7 +496,7 @@ static int f_afields(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err*
                     if (rx_wa_used(i)) {
                         const char* a;
                         rx_wa_alias(i, &a);
-                        if (strlen(a) == n && memcmp(a, s, n) == 0) {
+                        if (strlen(a) == n && rx_strncasecmp(a, s, n) == 0) {
                             area = i;
                             break;
                         }

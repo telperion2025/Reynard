@@ -236,7 +236,7 @@ rx_cmdwin* cmdwin_new(struct rx_ui* ui) {
     c->w.min_h = 4;
     c->w.visible = 1;
     c->maxlines = CMDWIN_MAXLINES;
-    gs_init(&c->ed, GS_MAXHIST);
+    gs_init(&c->ed, ui->ctx->history_max);
     cmdwin_layout(ui, c);
     c->w.render = cmdwin_render;
     c->w.key = cmdwin_key;

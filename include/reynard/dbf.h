@@ -35,7 +35,7 @@ typedef struct rx_fielddef {
     uint8_t type;  /**< RFT_C ... RFT_Y per spec §8.2 */
     uint8_t len;
     uint8_t dec;
-    uint32_t flags;
+    uint32_t flags; /**< VFP field flags as read (0x02 nullable, 0x04 binary) */
 } rx_fielddef;
 
 /* Field type codes (spec §8.2). */
@@ -64,6 +64,24 @@ int rx_dbf_reopen(rx_dbf* dbf, int newmode);
 int rx_dbf_is_exclusive(const rx_dbf* dbf);
 /** True when opened RD_READONLY (NOUPDATE). */
 int rx_dbf_is_readonly(const rx_dbf* dbf);
+/** Lock a record for the duration of one command, unless it is already
+ *  locked. Released by rx_autounlock, or by the next automatic lock. */
+int rx_autolock(rx_dbf* dbf, uint32_t recno);
+/** Release the automatic record lock, if any. */
+void rx_autounlock(rx_dbf* dbf);
+/** End of a command: write indexes changed under a shared open, then release
+ *  the index lock and automatic record locks of every open table. */
+int rx_data_command_end(void);
+/** Take the index lock and pick up changes other processes made to the
+ *  attached index files. Implied by rx_index_insert and rx_index_clear. */
+int rx_index_begin_change(rx_dbf* dbf);
+/** An open table whose indexes are stale and not yet given up on, or NULL. */
+rx_dbf* rx_data_next_stale(void);
+/** True when the attached indexes do not match the table (after a rollback,
+ *  a crash recovery or an index file from an older Reynard). */
+int rx_index_stale(const rx_dbf* dbf);
+/** Clear the stale mark once every tag has been rebuilt. */
+void rx_index_set_stale(rx_dbf* dbf, int stale);
 /** Raw header version byte and code page mark (for COPY STRUCTURE fidelity). */
 int rx_dbf_version_mark(const rx_dbf* dbf, uint8_t* version, uint8_t* mark);
 /** FOUND() state of the last LOCATE/CONTINUE (SEEK at M6). */
@@ -80,7 +98,7 @@ int rx_dbf_goto(rx_dbf* dbf, uint32_t recno);
 int rx_dbf_skip(rx_dbf* dbf, int32_t delta);
 int rx_dbf_bof(const rx_dbf* dbf, int* out);
 int rx_dbf_eof(const rx_dbf* dbf, int* out);
-int rx_dbf_recount(const rx_dbf* dbf, uint32_t* out);
+int rx_dbf_recount(rx_dbf* dbf, uint32_t* out);
 /** Current 1-based record number; 0 when past the end. */
 int rx_dbf_recno(const rx_dbf* dbf, uint32_t* out);
 /** Read field fldidx of the current record into out (memo loads on demand). */
@@ -131,6 +149,8 @@ int rx_dbf_create_full(const char* path, const rx_fielddef* fields, size_t n, ui
                        uint8_t cp_mark, int yy, int mm, int dd, rx_dbf** out);
 /** SET REPROCESS retry count (n, <0 = AUTOMATIC default policy). */
 void rx_data_set_reprocess(int n);
+/** REYNARD_NOUPDATE: open every table in a work area read-only from now on. */
+void rx_data_set_noupdate(int on);
 
 /* ---- scopes (spec §8.7) ---- */
 typedef struct rx_scope {
@@ -142,6 +162,8 @@ int rx_scope_range(const rx_dbf* dbf, const rx_scope* sc, uint32_t* start, uint3
                    int* restore);
 
 /* ---- SDF / DELIMITED serializers (spec §8.8) ---- */
+/** Buffer size that holds any line of these fields in either format. */
+size_t rx_text_line_max(const rx_dbf* dbf, const size_t* flds, size_t nf);
 int rx_sdf_write_line(const rx_dbf* dbf, const size_t* flds, size_t nf, const uint8_t* rec,
                       char* out, size_t outsz, size_t* outn);
 int rx_sdf_parse_line(const rx_dbf* dbf, const size_t* flds, size_t nf, const char* line, size_t n,
@@ -199,13 +221,19 @@ int rx_index_create(rx_dbf* dbf, const char* tag, const char* cdx_path, const ch
                     const char* for_expr, int flags, int additive);
 /** Drop all entries of tag (fi, ti). */
 int rx_index_clear(rx_dbf* dbf, int fi, int ti);
-/** Insert one (key, recno) entry into a tag (sorted insert; UNIQUE drops
- *  exact duplicates). */
+/** Set the key of one record in a tag; NULL removes it. Under a shared open
+ *  this takes the index lock until rx_index_flush or rx_data_command_end.
+ *  UNIQUE tags keep only the first record with a given key. */
 int rx_index_insert(rx_dbf* dbf, int fi, int ti, const rval* key, uint32_t recno);
-/** Remove every entry with this recno from every tag of every file. */
-int rx_index_delete_rec(rx_dbf* dbf, uint32_t recno);
-/** Seek in tag (fi, ti): exact=1 requires equality; otherwise first key >=
- *  the probe (FoxPro SEEK with SET EXACT OFF). *found set accordingly. */
+/** Key type of a tag: C, N, D, I, L, or 0 when only evaluating the key
+ *  expression can tell (then call rx_tag_set_key_type before using it). */
+int rx_tag_key_type(const rx_dbf* dbf, int fi, int ti);
+/** Declare the key type by means of a sample value of the key expression. */
+void rx_tag_set_key_type(rx_dbf* dbf, int fi, int ti, const rval* sample);
+/** Seek in tag (fi, ti). Character keys: exact=1 compares whole keys
+ *  (trailing blanks ignored), exact=0 matches keys that begin with the
+ *  probe. *recno_out receives the match, or on a miss the next record in
+ *  order (0 = none). R_ERR_TYPE when the probe has the wrong type. */
 int rx_index_seek_tag(rx_dbf* dbf, int fi, int ti, const rval* key, int exact, uint32_t* recno_out,
                       int* found);
 /** Seek in the controlling order. */
@@ -216,7 +244,7 @@ int rx_index_key_count(const rx_dbf* dbf, int fi, int ti, uint32_t* out);
 int rx_index_recno_at(const rx_dbf* dbf, uint32_t pos, uint32_t* recno_out);
 /** 0-based ordered position of recno in the controlling order, -1 if absent. */
 int rx_index_pos_of(const rx_dbf* dbf, uint32_t recno, int64_t* pos_out);
-/** Encode an rval to the canonical sortable key form (internal, cdx.c). */
+/** Encode an rval so that memcmp orders values (type byte + key bytes). */
 int rx_key_encode(const rval* v, struct strbuf* out);
 
 /* Work areas (mirror SELECT()/USED()/ALIAS()); area 1..255, 0 = current */

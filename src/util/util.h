@@ -46,6 +46,7 @@ int rstr_cmp(const r_str* a, const r_str* b);
 void rval_set_str(rval* v, char* utf8, size_t n);
 /** Case-insensitive ASCII compare of NUL-terminated strings. */
 int rx_strcasecmp(const char* a, const char* b);
+int rx_strncasecmp(const char* a, const char* b, size_t n);
 /* FoxPro LIKE/EXCEPT wildcard match: * and ? (M5) */
 int rx_wildmatch(const char* pat, const char* str);
 /** Uppercase ASCII in place. */
@@ -69,6 +70,12 @@ size_t utf8_decode(const char* s, size_t n, uint32_t* cp);
 size_t utf8_encode(uint32_t cp, char* out);
 /** Number of codepoints in a UTF-8 string. */
 size_t utf8_length(const char* s, size_t n);
+/** Byte offset of character k (0-based); n when there are fewer. */
+size_t utf8_offset(const char* s, size_t n, size_t k);
+/** Change case in place; letters outside the DOS/Windows code pages stay. */
+void utf8_setcase(char* s, size_t n, int up);
+/** True for a letter utf8_setcase knows. */
+int utf8_is_letter(uint32_t cp);
 /** Display width: 1 per codepoint, 0 for combining marks (minimal table). */
 int utf8_cp_width(uint32_t cp);
 
@@ -111,12 +118,16 @@ void rx_sha256(const void* data, size_t n, uint8_t out[32]);
 void rx_log_init(void); /* reads RX_LOG once */
 void rx_log(int level, const char* fmt, ...);
 
+/* ---- str.c: file helpers ---- */
+/** 1 when path is a file (not a directory) this process may read. */
+int rx_file_readable(const char* path);
+
 /* ---- cfg.c: reynard.cfg parsing ---- */
 typedef struct rx_cfg {
     char path[260];
     long history;     /* HISTORY = n */
     int codepage;     /* CODEPAGE_DEFAULT = n, 0 = unset */
-    char mouse[16];   /* MOUSE = auto|sgr|... */
+    char mouse[16];   /* MOUSE = auto|sgr|...|off */
     int utf8;         /* -1 unset, 0 off, 1 on */
     char** set_lines; /* raw SET statements to replay at startup */
     size_t n_set;
@@ -126,6 +137,10 @@ typedef struct rx_cfg {
 
 int rx_cfg_load(rx_cfg* cfg, const char* override_path);
 void rx_cfg_free(rx_cfg* cfg);
+/** Turn one of cfg->set_lines into the command that applies it: "SET x ..."
+ *  lines run as written, "KEY = value" becomes "SET KEY ON|OFF" or
+ *  "SET KEY TO value". The caller frees the result. */
+char* rx_cfg_command(const char* line);
 /** Default config path: $REYNARD_CFG or $XDG_CONFIG_HOME/reynard/reynard.cfg. */
 int rx_cfg_default_path(char* out, size_t outsz);
 

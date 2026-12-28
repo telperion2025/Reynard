@@ -132,7 +132,7 @@ static int f_alias(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* e
                 if (rx_wa_used(i)) {
                     const char* a;
                     rx_wa_alias(i, &a);
-                    if (n == strlen(a) && memcmp(s, a, n) == 0) {
+                    if (n == strlen(a) && rx_strncasecmp(s, a, n) == 0) {
                         area = i;
                         break;
                     }
@@ -178,7 +178,7 @@ static int f_select(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* 
             if (rx_wa_used(i)) {
                 const char* a;
                 rx_wa_alias(i, &a);
-                if (strlen(a) == n && memcmp(s, a, n) == 0) {
+                if (strlen(a) == n && rx_strncasecmp(s, a, n) == 0) {
                     f_num(c, out, i);
                     return R_OK;
                 }
@@ -210,7 +210,7 @@ static int f_used(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* er
                 if (rx_wa_used(i)) {
                     const char* a;
                     rx_wa_alias(i, &a);
-                    if (strlen(a) == n && memcmp(s, a, n) == 0) {
+                    if (strlen(a) == n && rx_strncasecmp(s, a, n) == 0) {
                         area = i;
                         break;
                     }
@@ -457,7 +457,7 @@ static int area_arg(rx_ctx* c, const rval* v, int* area, r_err* err) {
             if (rx_wa_used(i)) {
                 const char* a;
                 rx_wa_alias(i, &a);
-                if (strlen(a) == n && memcmp(a, s, n) == 0) {
+                if (strlen(a) == n && rx_strncasecmp(a, s, n) == 0) {
                     *area = i;
                     return R_OK;
                 }

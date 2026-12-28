@@ -456,11 +456,13 @@ static int cb_sort(rx_ctx* ctx, rx_dbf* dbf, uint32_t recno, void* ud) {
     sb_init(&kb);
     for (size_t k = 0; k < u->nkeys; k++) {
         const char* fname = NULL;
+        const char* flag = NULL;
         size_t ci = 0;
         for (size_t i = 0; i < u->s->nclause; i++) {
             if (strcmp(u->s->clauses[i].key, "SORTFLD") == 0) {
                 if (ci == k) {
                     fname = u->s->clauses[i].word;
+                    flag = u->s->clauses[i].text;
                 }
                 ci++;
             }
@@ -481,6 +483,11 @@ static int cb_sort(rx_ctx* ctx, rx_dbf* dbf, uint32_t recno, void* ud) {
         sb_init(&kb2);
         rx_key_encode(&v, &kb2);
         rx_rval_free(&v);
+        if (flag && strchr(flag, 'C') && kb2.len && kb2.buf[0] == 'C') {
+            for (size_t i = 1; i < kb2.len; i++) { /* /C: ignore case */
+                kb2.buf[i] = (char)toupper((unsigned char)kb2.buf[i]);
+            }
+        }
         uint8_t hdr[2];
         put_u16le(hdr, (uint16_t)kb2.len);
         sb_put(&kb, (const char*)hdr, 2);
@@ -936,6 +943,11 @@ int rx_cmd_gather(rx_ctx* ctx, rx_stmt* s) {
     }
     uint32_t recno;
     rx_dbf_recno(dbf, &recno);
+    rc = rx_dbf_is_readonly(dbf) ? R_ERR_IO_PERM : rx_autolock(dbf, recno);
+    if (rc != R_OK) {
+        free(flds);
+        return aggr_raise(ctx, s, rc, "GATHER");
+    }
     for (size_t i = 0; i < nf; i++) {
         rx_fielddef fd;
         rx_dbf_field_def(dbf, flds[i], &fd);

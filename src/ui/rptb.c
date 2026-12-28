@@ -102,7 +102,7 @@ static void rptb_render(rx_ui* ui, rpt_file* rf, int is_label, int sel, int cy, 
 static int rptb_prompt(rx_ui* ui, rpt_file* rf, int is_label, int sel, int cy, int cx,
                        const char* prompt, char* out, size_t outsz) {
     getsay ed;
-    gs_init(&ed, 0);
+    gs_init(&ed, GS_MAXHIST);
     int cancelled = 0;
     for (;;) {
         rptb_render(ui, rf, is_label, sel, cy, cx, prompt, &ed);

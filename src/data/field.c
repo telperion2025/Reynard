@@ -12,7 +12,23 @@
 
 #include "util/util.h"
 
-static int decode_char(const rx_dbf* dbf, const uint8_t* raw, uint8_t len, rval* out) {
+#define RX_JDN_1970 2440588L /* Julian day number of 1970-01-01 */
+
+static uint64_t rd_le(const uint8_t* p, int n) {
+    uint64_t v = 0;
+    while (n-- > 0) {
+        v = (v << 8) | p[n];
+    }
+    return v;
+}
+
+static void wr_le(uint8_t* p, uint64_t v, int n) {
+    for (int i = 0; i < n; i++) {
+        p[i] = (uint8_t)(v >> (8 * i));
+    }
+}
+
+int rx_field_decode_char(const rx_dbf* dbf, const uint8_t* raw, size_t len, rval* out) {
     char* utf8 = NULL;
     size_t n = 0;
     int rc = R_OK;
@@ -20,7 +36,7 @@ static int decode_char(const rx_dbf* dbf, const uint8_t* raw, uint8_t len, rval*
         rc = cp_to_utf8(dbf->codepage, raw, len, &utf8, &n);
     } else {
         /* No code page mark: bytes pass through unconverted. */
-        utf8 = malloc((size_t)len + 1);
+        utf8 = malloc(len + 1);
         if (!utf8) {
             RX_FATAL("out of memory");
         }
@@ -40,7 +56,7 @@ int rx_field_decode(const rx_dbf* dbf, size_t fldidx, const uint8_t* raw, rval* 
     rx_rval_undef(out);
     switch (f->type) {
     case RFT_C:
-        return decode_char(dbf, raw, f->len, out);
+        return rx_field_decode_char(dbf, raw, f->len, out);
     case RFT_N:
     case RFT_F: {
         int blank;
@@ -51,31 +67,19 @@ int rx_field_decode(const rx_dbf* dbf, size_t fldidx, const uint8_t* raw, rval* 
         return R_OK;
     }
     case RFT_I: {
-        if (f->len < 4) {
-            return R_ERR_DBF_FIELDS;
-        }
-        int32_t v;
-        memcpy(&v, raw, 4);
         out->t = RX_T_I;
-        out->u.i = v;
+        out->u.i = (int32_t)(uint32_t)rd_le(raw, 4);
         return R_OK;
     }
     case RFT_Y: {
-        if (f->len < 8) {
-            return R_ERR_DBF_FIELDS;
-        }
-        int64_t v;
-        memcpy(&v, raw, 8);
         out->t = RX_T_Y;
-        out->u.y = v;
+        out->u.y = (int64_t)rd_le(raw, 8);
         return R_OK;
     }
     case RFT_B: {
-        if (f->len < 8) {
-            return R_ERR_DBF_FIELDS;
-        }
+        uint64_t bits = rd_le(raw, 8);
         double d;
-        memcpy(&d, raw, 8);
+        memcpy(&d, &bits, 8);
         out->t = RX_T_B;
         out->u.b = d;
         return R_OK;
@@ -108,25 +112,25 @@ int rx_field_decode(const rx_dbf* dbf, size_t fldidx, const uint8_t* raw, rval* 
         return R_OK;
     }
     case RFT_T: {
-        if (f->len < 8) {
-            return R_ERR_DBF_FIELDS;
-        }
-        int32_t julian, ms;
-        memcpy(&julian, raw, 4);
-        memcpy(&ms, raw + 4, 4);
+        /* Julian day number + milliseconds since midnight; 0 = empty */
+        uint32_t jdn = (uint32_t)rd_le(raw, 4);
+        int32_t ms = (int32_t)(uint32_t)rd_le(raw + 4, 4);
         out->t = RX_T_T;
+        if (jdn == 0) {
+            return R_OK;
+        }
+        int y, m, d;
+        rx_civil((long)jdn - RX_JDN_1970, &y, &m, &d);
+        if (y < 1 || y > 9999 || ms < 0 || ms >= 86400000) {
+            return R_ERR_DATE_RANGE;
+        }
+        if (ms % 1000 == 999 && ms < 86399999) {
+            ms++; /* Visual FoxPro often stores 16:10:00 as 16:09:59.999 */
+        }
+        out->u.tm.d.y = (int16_t)y;
+        out->u.tm.d.m = (int16_t)m;
+        out->u.tm.d.d = (int16_t)d;
         out->u.tm.ms = ms;
-        /* VFP julian day 0 = 4713 BC; convert to civil date. */
-        long j = julian + 2440588L - 1; /* unix epoch alignment */
-        long a = (j + 32044L);
-        long b = (4 * a + 3) / 146097;
-        long c = a - (146097 * b) / 4;
-        long dd = (4 * c + 3) / 1461;
-        long e = c - (1461 * dd) / 4;
-        long m = (5 * e + 2) / 153;
-        out->u.tm.d.d = (int16_t)(e - (153 * m + 2) / 5 + 1);
-        out->u.tm.d.m = (int16_t)(m + 3 - 12 * (m / 10));
-        out->u.tm.d.y = (int16_t)(100 * b + dd - 4800 + m / 10);
         return R_OK;
     }
     case RFT_L: {
@@ -153,12 +157,8 @@ int rx_field_decode(const rx_dbf* dbf, size_t fldidx, const uint8_t* raw, rval* 
     case RFT_M:
     case RFT_G:
     case RFT_P: {
-        /* Memo/general/picture: M1 reads the block number only; the memo
-           payload load lands with FPT/DBT support at M2. */
-        char tmp[11];
-        memcpy(tmp, raw, 10);
-        tmp[10] = '\0';
-        uint32_t blk = (uint32_t)strtoul(tmp, NULL, 10);
+        /* block number only: rx_dbf_get loads the payload */
+        uint32_t blk = rx_blk_get(f, raw);
         if (f->type == RFT_M) {
             out->t = RX_T_M;
             out->u.memo.blk = blk;
@@ -203,7 +203,7 @@ static double rval_num_or(const rval* v, int* ok) {
     }
 }
 
-int rx_field_encode(rx_dbf* dbf, size_t fldidx, const rval* in, uint8_t* raw) {
+int rx_field_encode(const rx_dbf* dbf, size_t fldidx, const rval* in, uint8_t* raw, size_t* used) {
     const rx_fielddef* f = &dbf->fields[fldidx];
     memset(raw, ' ', f->len);
     switch (f->type) {
@@ -235,11 +235,15 @@ int rx_field_encode(rx_dbf* dbf, size_t fldidx, const rval* in, uint8_t* raw) {
             }
             memcpy(raw, cp, cn);
             free(cp);
+            n = cn;
         } else {
             if (n > f->len) {
                 n = f->len;
             }
             memcpy(raw, s, n);
+        }
+        if (used) {
+            *used = n;
         }
         return R_OK;
     }
@@ -270,11 +274,13 @@ int rx_field_encode(rx_dbf* dbf, size_t fldidx, const rval* in, uint8_t* raw) {
             memset(raw, 0, 4);
             return R_OK;
         }
-        if (!ok || f->len < 4) {
+        if (!ok) {
             return R_ERR_TYPE;
         }
-        int32_t v = (int32_t)d;
-        memcpy(raw, &v, 4);
+        if (!(d > -2147483649.0 && d < 2147483648.0)) {
+            return R_ERR_RANGE; /* does not fit: keep the old value */
+        }
+        wr_le(raw, (uint32_t)(int32_t)d, 4);
         return R_OK;
     }
     case RFT_Y: {
@@ -284,11 +290,18 @@ int rx_field_encode(rx_dbf* dbf, size_t fldidx, const rval* in, uint8_t* raw) {
             memset(raw, 0, 8);
             return R_OK;
         }
-        if (!ok || f->len < 8) {
+        if (!ok) {
             return R_ERR_TYPE;
         }
-        int64_t v = (int64_t)(d * 10000.0 + (d < 0 ? -0.5 : 0.5));
-        memcpy(raw, &v, 8);
+        if (in->t == RX_T_Y) {
+            wr_le(raw, (uint64_t)in->u.y, 8); /* exact */
+            return R_OK;
+        }
+        double scaled = d * 10000.0 + (d < 0 ? -0.5 : 0.5);
+        if (!(scaled > -9.2233720368547e18 && scaled < 9.2233720368547e18)) {
+            return R_ERR_RANGE;
+        }
+        wr_le(raw, (uint64_t)(int64_t)scaled, 8);
         return R_OK;
     }
     case RFT_B: {
@@ -298,10 +311,12 @@ int rx_field_encode(rx_dbf* dbf, size_t fldidx, const rval* in, uint8_t* raw) {
             memset(raw, 0, 8);
             return R_OK;
         }
-        if (!ok || f->len < 8) {
+        if (!ok) {
             return R_ERR_TYPE;
         }
-        memcpy(raw, &d, 8);
+        uint64_t bits;
+        memcpy(&bits, &d, 8);
+        wr_le(raw, bits, 8);
         return R_OK;
     }
     case RFT_D: {
@@ -320,17 +335,20 @@ int rx_field_encode(rx_dbf* dbf, size_t fldidx, const rval* in, uint8_t* raw) {
         return R_OK;
     }
     case RFT_T: {
-        if (in->t == RX_T_U) {
-            memset(raw, 0, 8);
-            return R_OK;
-        }
-        if (in->t != RX_T_T || f->len < 8) {
+        memset(raw, 0, 8);
+        r_dt t = {{0, 0, 0}, 0};
+        if (in->t == RX_T_T) {
+            t = in->u.tm;
+        } else if (in->t == RX_T_D) {
+            t.d = in->u.d; /* midnight */
+        } else if (in->t != RX_T_U) {
             return R_ERR_TYPE;
         }
-        long j = rx_julian(in->u.tm.d.y, in->u.tm.d.m, in->u.tm.d.d) + 2440588L - 1;
-        int32_t jul = (int32_t)j;
-        memcpy(raw, &jul, 4);
-        memcpy(raw + 4, &in->u.tm.ms, 4);
+        if (t.d.y == 0) {
+            return R_OK;
+        }
+        wr_le(raw, (uint32_t)(rx_julian(t.d.y, t.d.m, t.d.d) + RX_JDN_1970), 4);
+        wr_le(raw + 4, (uint32_t)t.ms, 4);
         return R_OK;
     }
     case RFT_L: {
