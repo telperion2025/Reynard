@@ -9,3 +9,9 @@ version = 1
 path = ["**", ".github/**", ".clang-format", ".editorconfig", ".gitignore", "LICENSE"]
 SPDX-License-Identifier = "BSD-2-Clause"
 SPDX-FileCopyrightText = "2025 The Reynard contributors"
+
+# Files made by Visual FoxPro, see testdata/reference/PROVENANCE.txt
+[[annotations]]
+path = ["testdata/reference/*.dbf", "testdata/reference/*.CDX", "testdata/reference/*.FPT"]
+SPDX-License-Identifier = "MIT"
+SPDX-FileCopyrightText = "2006-2024 Keith Morrison"

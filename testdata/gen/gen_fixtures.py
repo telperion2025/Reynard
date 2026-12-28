@@ -18,11 +18,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def dbf_bytes(fields, records, version=0x03, cp_mark=0x01, year=2025, month=1, day=15):
     """fields: list of (name, type, len, dec); records: list of (deleted, [raw field bytes])"""
     nf = len(fields)
-    header_size = 32 + 32 * nf + 1
+    vfp = 0x30 <= version <= 0x32
+    # Visual FoxPro tables carry 263 bytes for the database container path
+    header_size = 32 + 32 * nf + 1 + (263 if vfp else 0)
     rec_size = 1 + sum(f[2] for f in fields)
     hdr = bytearray(32)
     hdr[0] = version
-    hdr[1] = year - 1900
+    hdr[1] = year % 100 if vfp else year - 1900
     hdr[2] = month
     hdr[3] = day
     struct.pack_into("<I", hdr, 4, len(records))
@@ -30,14 +32,20 @@ def dbf_bytes(fields, records, version=0x03, cp_mark=0x01, year=2025, month=1, d
     struct.pack_into("<H", hdr, 10, rec_size)
     hdr[29] = cp_mark
     out = bytearray(hdr)
+    displacement = 1
     for name, typ, ln, dec in fields:
         d = bytearray(32)
         d[0:len(name)] = name.encode("ascii")
         d[11] = ord(typ)
         d[16] = ln
         d[17] = dec
+        if vfp:
+            struct.pack_into("<I", d, 12, displacement)
+        displacement += ln
         out += d
     out.append(0x0D)
+    if vfp:
+        out += bytes(263)
     for deleted, vals in records:
         out.append(0x2A if deleted else 0x20)
         for v in vals:
@@ -147,7 +155,7 @@ def main():
     with open(os.path.join(out, "cp437.dbf"), "wb") as f:
         f.write(dbf_bytes([("TXT", "C", 10, 0)],
                           [(False, [c(b"caf\x82", 10)])], version=0x30, cp_mark=0x01))
-    # FoxPro-version (0x30) variant of people for version-byte coverage
+    # Visual FoxPro (0x30) variant of people for version-byte coverage
     with open(os.path.join(out, "people30.dbf"), "wb") as f:
         f.write(dbf_bytes(PEOPLE_FIELDS, PEOPLE, version=0x30, cp_mark=0x03))
     # fuzz seeds: tiny malformed inputs for the libFuzzer corpus

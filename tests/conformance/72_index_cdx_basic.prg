@@ -4,6 +4,8 @@ INDEX ON UPPER(name) TAG NM
 ? ORDER(), TAGCOUNT(), KEY(1), KEYCOUNT()
 LIST OFF FIELDS name
 SEEK "carol"
+? FOUND()
+SEEK "CAROL"
 ? FOUND(), RECNO(), TRIM(name)
 SEEK "zzz"
 ? FOUND(), EOF(), RECNO()

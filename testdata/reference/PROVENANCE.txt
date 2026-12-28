@@ -8,12 +8,18 @@ entry here listing: producing tool and version, originator, date, and
 redistribution permission. CI refuses compatibility tests when a listed
 file is missing, and files without provenance must never be committed.
 
-Status at M1: no external reference files are committed yet. The
-conformance suite uses the synthetic generated fixtures in
-testdata/gen/ (regenerable via tests/gen_fixtures.py equivalent
-testdata/gen/gen_fixtures.py), which follow docs/formats.md exactly.
+The Visual FoxPro files listed at the end are used by the test suite. Most
+other tests use the synthetic fixtures in testdata/gen/ (regenerable with
+testdata/gen/gen_fixtures.py).
 
 Planned entries (to be filled when real fixtures are contributed):
   # people_fox26.dbf  — FoxPro 2.6a for DOS, CREATE TABLE + APPEND, 2025-xx-xx
   # people_dbase3.dbf — dBase III+ 1.0, ...
   # people_vfp9.dbf   — VFP 9 SP2, ...
+
+calls.dbf calls.CDX calls.FPT, setup.dbf setup.CDX, types.dbf types.CDX
+  Tool:    Microsoft Visual FoxPro (the sample contact database)
+  Source:  the "dbf" Ruby gem, version 5.1.1, spec/fixtures/foxprodb
+           https://github.com/infused/dbf
+  License: MIT, Copyright (c) 2006-2024 Keith Morrison; LICENSES/MIT.txt
+  Used by: reynard-harness foxpro (ctest foxpro_files). Unchanged copies.
