@@ -48,7 +48,7 @@ int resolve_index_m6(rx_ctx* ctx, const char* name, char* out, size_t outsz) {
     char cand[600];
     for (int e = 0; exts[e]; e++) {
         snprintf(cand, sizeof(cand), "%s%s", name, exts[e]);
-        if (access(cand, F_OK) == 0) {
+        if (rx_file_find(cand)) {
             snprintf(out, outsz, "%s", cand);
             return R_OK;
         }
@@ -56,7 +56,7 @@ int resolve_index_m6(rx_ctx* ctx, const char* name, char* out, size_t outsz) {
     if (ctx->set.defdir[0]) {
         for (int e = 0; exts[e]; e++) {
             snprintf(cand, sizeof(cand), "%s/%s%s", ctx->set.defdir, name, exts[e]);
-            if (access(cand, F_OK) == 0) {
+            if (rx_file_find(cand)) {
                 snprintf(out, outsz, "%s", cand);
                 return R_OK;
             }
@@ -69,7 +69,7 @@ int resolve_index_m6(rx_ctx* ctx, const char* name, char* out, size_t outsz) {
         for (char* dir = strtok_r(pathcopy, ",;", &save); dir; dir = strtok_r(NULL, ",;", &save)) {
             for (int e = 0; exts[e]; e++) {
                 snprintf(cand, sizeof(cand), "%s/%s%s", dir, name, exts[e]);
-                if (access(cand, F_OK) == 0) {
+                if (rx_file_find(cand)) {
                     snprintf(out, outsz, "%s", cand);
                     return R_OK;
                 }

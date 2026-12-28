@@ -7,6 +7,7 @@
 /* POSIX system headers come before project headers here: <unistd.h>
    defines R_OK for access(2), and reynard/status.h must own R_OK (=0). */
 #include <ctype.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +94,44 @@ void rx_strtoupper(char* s) {
     }
 }
 
+int rx_file_find(char* path) {
+    if (access(path, F_OK) == 0) {
+        return 1;
+    }
+    char* base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!*base) {
+        return 0;
+    }
+    char keep = *base;
+    *base = '\0';
+    DIR* d = opendir(*path ? path : ".");
+    *base = keep;
+    if (!d) {
+        return 0;
+    }
+    char asked[256], best[256] = "";
+    size_t n = strlen(base);
+    if (n >= sizeof(asked)) {
+        closedir(d);
+        return 0;
+    }
+    memcpy(asked, base, n + 1);
+    for (struct dirent* e; (e = readdir(d)) != NULL;) {
+        if (rx_strcasecmp(e->d_name, asked) != 0 || (best[0] && strcmp(e->d_name, best) > 0)) {
+            continue;
+        }
+        struct stat st;
+        memcpy(base, e->d_name, n); /* the same length */
+        if (stat(path, &st) == 0 && !S_ISDIR(st.st_mode)) {
+            memcpy(best, base, n + 1);
+        }
+    }
+    closedir(d);
+    memcpy(base, best[0] ? best : asked, n);
+    return best[0] != '\0';
+}
+
 char* rx_strdup(const char* s) {
     if (!s) {
         return NULL;
@@ -103,6 +142,19 @@ char* rx_strdup(const char* s) {
         RX_FATAL("out of memory");
     }
     memcpy(copy, s, n + 1);
+    return copy;
+}
+
+char* rx_memdup0(const char* s, size_t n) {
+    if (!s) {
+        return NULL;
+    }
+    char* copy = malloc(n + 1);
+    if (!copy) {
+        RX_FATAL("out of memory");
+    }
+    memcpy(copy, s, n);
+    copy[n] = '\0';
     return copy;
 }
 

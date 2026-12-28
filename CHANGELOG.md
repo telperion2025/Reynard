@@ -23,6 +23,14 @@ Reynard is pre-1.0, versions are milestone tags M0..M10 then v1.0.0.
 ### FoxPro files
 - .CDX and .IDX files now have FoxPro's layout (the old ones were readable by
   Reynard only). Old Reynard index files are still read.
+- Files are found whatever the case of their names, as in DOS: USE people
+  opens PEOPLE.DBF, with PEOPLE.CDX and PEOPLE.FPT.
+- Code pages 852, 1250 and 1251; tables marked 1250 or 1251 were read as 1252
+  and lost their letters when written.
+- A new table with memo fields gets its .FPT at once; .SCX, .FRX, .LBX, .MNX,
+  .PJX and .DBC files open with their own memo files.
+- Impossible dates in a table read as empty; numbers wider than 20 digits,
+  which other programs write, can be read.
 - Visual FoxPro tables: 4-byte memo pointers, the database link in the header,
   two-digit header year, times stored a millisecond short.
 
@@ -40,6 +48,10 @@ Reynard is pre-1.0, versions are milestone tags M0..M10 then v1.0.0.
 - PARAMETERS works in procedures and with DO file WITH; functions without
   RETURN give .T.; an error in a function shows its own line, once.
 - & macros work in loops and block headers; `;` continues a line anywhere.
+- REPLACE takes its scope, FOR and WHILE after the fields too; SCATTER TO and
+  GATHER FROM take an array name; SCATTER MEMVAR MEMO.
+- Text with zero bytes (printer codes) kept in a variable was copied wrongly
+  and showed other memory.
 - A syntax error in an operand no longer crashes the parser.
 - The .RXP cache never loaded (its header was checked against itself) and did
   not store index expressions. Both are fixed; format version 2.
@@ -54,7 +66,7 @@ Reynard is pre-1.0, versions are milestone tags M0..M10 then v1.0.0.
   the script was wrong) and built.
 - Seven fuzz targets instead of one; valgrind follows into the program under
   test; new tests `shared_tables` and `foxpro_files`; every conformance case
-  also runs from its compiled program; conformance cases 98-106.
+  also runs from its compiled program; conformance cases 98-107.
 
 ## [1.0.0] — M0..M10
 

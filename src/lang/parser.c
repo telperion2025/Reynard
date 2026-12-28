@@ -2497,6 +2497,10 @@ static int parse_stmt_into(parser* p, rx_stmt* s) {
                 if (!npairs) {
                     return pk_fail(p, s->line, s->col, "REPLACE requires field WITH expression");
                 }
+                rc = parse_scope_fw(p, s); /* it may also follow the fields */
+                if (rc != R_OK) {
+                    return rc;
+                }
                 if (!end_of_line(p)) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in REPLACE");
                 }
@@ -2789,7 +2793,7 @@ static int parse_stmt_into(parser* p, rx_stmt* s) {
                 }
                 break;
             }
-            case ST_SCATTER:
+            case ST_SCATTER: {
                 while (!end_of_line(p)) {
                     if (pk_word_is(p, "FIELDS")) {
                         if (parse_fields(p, s) < 0) {
@@ -2802,11 +2806,14 @@ static int parse_stmt_into(parser* p, rx_stmt* s) {
                         break;
                     }
                 }
-                if (pk_word_is(p, "TO")) {
+                int has_to = pk_word_is(p, "TO");
+                if (has_to) {
                     pk_adv(p);
                 }
-                if (pk_word_is(p, "ARRAY")) {
-                    pk_adv(p);
+                if (pk_word_is(p, "ARRAY") || (has_to && !pk_word_is(p, "MEMVAR"))) {
+                    if (pk_word_is(p, "ARRAY")) {
+                        pk_adv(p); /* FoxPro has just TO <array> */
+                    }
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected array name");
                     }
@@ -2815,24 +2822,28 @@ static int parse_stmt_into(parser* p, rx_stmt* s) {
                 } else if (pk_word_is(p, "MEMVAR")) {
                     st_add_clause(s, "MEMVAR", "", NULL);
                     pk_adv(p);
-                    if (pk_word_is(p, "BLANK")) {
-                        st_add_clause(s, "BLANK", "", NULL);
-                        pk_adv(p);
-                    }
                 } else {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col,
                                    "Expected ARRAY or MEMVAR after SCATTER TO");
+                }
+                while (pk_word_is(p, "MEMO") || pk_word_is(p, "BLANK")) {
+                    st_add_clause(s, pk_word_is(p, "MEMO") ? "MEMO" : "BLANK", "", NULL);
+                    pk_adv(p);
                 }
                 if (!end_of_line(p)) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in SCATTER");
                 }
                 break;
-            case ST_GATHER:
-                if (pk_word_is(p, "FROM")) {
+            }
+            case ST_GATHER: {
+                int has_to = pk_word_is(p, "FROM");
+                if (has_to) {
                     pk_adv(p);
                 }
-                if (pk_word_is(p, "ARRAY")) {
-                    pk_adv(p);
+                if (pk_word_is(p, "ARRAY") || (has_to && !pk_word_is(p, "MEMVAR"))) {
+                    if (pk_word_is(p, "ARRAY")) {
+                        pk_adv(p);
+                    }
                     if (pk_cur(p)->kind != TK_WORD) {
                         return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Expected array name");
                     }
@@ -2861,6 +2872,7 @@ static int parse_stmt_into(parser* p, rx_stmt* s) {
                     return pk_fail(p, pk_cur(p)->line, pk_cur(p)->col, "Syntax error in GATHER");
                 }
                 break;
+            }
             case ST_READ:
                 rc = parse_read_clauses(p, s);
                 if (rc != R_OK) {

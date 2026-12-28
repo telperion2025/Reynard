@@ -75,7 +75,7 @@ Status legend: ✅ implemented (milestone noted), 🚧 partial, ⏳ planned (mil
 | `SEEK e` | ✅ M6 (controlling order, case-sensitive; SET EXACT ON = whole key, OFF = start of the key; miss → EOF, FOUND()=.F.; SET DELETED ON skips deleted entries) |
 | `INDEX ON e TO file \| TAG t [OF cdx] [FOR e] [UNIQUE] [DESCENDING] [ADDITIVE]` / `REINDEX` | ✅ M6 (structural CDX tag or standalone .idx; new tag becomes controlling; REINDEX rebuilds all tags) |
 | `SET INDEX TO [f1[,f2...]] [ADDITIVE]` / `SET ORDER TO [n \| [TAG] t [OF cdx] \| e]` / `SET UNIQUE ON\|OFF` | ✅ M6 (SET INDEX TO bare closes non-structural files; ORDER 0 = natural order) |
-| `APPEND BLANK` / `APPEND FROM f [TYPE] SDF\|DELIMITED [WITH c\|BLANK\|TAB]` (bare APPEND ✅ M4: append-mode BROWSE grid interactively, R_ERR_NOUI 601 in batch) / `REPLACE [scope] [FOR/WHILE] f WITH e, ...` / `DELETE` / `RECALL` / `PACK` / `ZAP` / `COPY TO f [FIELDS..] [scope] [TYPE SDF\|DELIMITED [WITH..]]` / `COPY STRUCTURE TO f [FIELDS..] [EXTENDED]` / `CREATE f FROM struct` / `FLUSH` / `UNLOCK [ALL]` | ✅ M2; SORT TO/TOTAL TO/COUNT/SUM/AVERAGE/CALCULATE/SCATTER/GATHER ⏳ M7+ |
+| `APPEND BLANK` / `APPEND FROM f [TYPE] SDF\|DELIMITED [WITH c\|BLANK\|TAB]` (bare APPEND ✅ M4: append-mode BROWSE grid interactively, R_ERR_NOUI 601 in batch) / `REPLACE [scope] f WITH e, ... [scope] [FOR/WHILE]` / `DELETE` / `RECALL` / `PACK` / `ZAP` / `COPY TO f [FIELDS..] [scope] [TYPE SDF\|DELIMITED [WITH..]]` / `COPY STRUCTURE TO f [FIELDS..] [EXTENDED]` / `CREATE f FROM struct` / `FLUSH` / `UNLOCK [ALL]` | ✅ M2; SORT TO/TOTAL TO/COUNT/SUM/AVERAGE/CALCULATE/SCATTER/GATHER ⏳ M7+ |
 | alias prefixes `alias->field`, `m.var` | ✅ |
 
 ### Environment

@@ -1148,17 +1148,13 @@ int rx_resolve_res(rx_ctx* ctx, const char* name, const char* ext, char* out, si
         snprintf(base, sizeof(base), "%s.%s", name, ext);
     }
     snprintf(out, outsz, "%s", base);
-    FILE* f = fopen(out, "rb");
-    if (f) {
-        fclose(f);
+    if (rx_file_find(out)) {
         return R_OK;
     }
     if (ctx->set.defdir[0]) {
         char cand[700];
         snprintf(cand, sizeof(cand), "%s/%s", ctx->set.defdir, base);
-        f = fopen(cand, "rb");
-        if (f) {
-            fclose(f);
+        if (rx_file_find(cand)) {
             snprintf(out, outsz, "%s", cand);
             return R_OK;
         }
@@ -1170,9 +1166,7 @@ int rx_resolve_res(rx_ctx* ctx, const char* name, const char* ext, char* out, si
         for (char* d = strtok_r(pc, ",;", &save); d; d = strtok_r(NULL, ",;", &save)) {
             char cand[700];
             snprintf(cand, sizeof(cand), "%s/%s", d, base);
-            f = fopen(cand, "rb");
-            if (f) {
-                fclose(f);
+            if (rx_file_find(cand)) {
                 snprintf(out, outsz, "%s", cand);
                 return R_OK;
             }

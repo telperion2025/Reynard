@@ -208,7 +208,15 @@ int rx_dbf_create_full(const char* path, const rx_fielddef* fields, size_t n, ui
         return R_ERR_IO_WRITE;
     }
     close(fd);
-    return rx_dbf_open(path, RD_EXCLUSIVE, out);
+    int rc = rx_dbf_open(path, RD_EXCLUSIVE, out);
+    if (rc == R_OK && memo) {
+        rc = rx_memo_open(*out, 1); /* other programs refuse a table without it */
+        if (rc != R_OK) {
+            rx_dbf_close(*out);
+            *out = NULL;
+        }
+    }
+    return rc;
 }
 
 int rx_dbf_create(const char* path, const rx_fielddef* fields, size_t n, rx_dbf** out) {

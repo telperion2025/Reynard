@@ -421,7 +421,7 @@ static int load_var(rx_ctx* ctx, const char* name, rval* out, r_err* err, int li
         }
         *out = mv->aelem[0];
         if (out->t == RX_T_C && out->u.c.utf8) {
-            out->u.c.utf8 = rx_strdup(out->u.c.utf8);
+            out->u.c.utf8 = rx_memdup0(out->u.c.utf8, mv->aelem[0].u.c.n);
             out->u.c.n = mv->aelem[0].u.c.n;
         } else if (out->t == RX_T_M && out->u.memo.loaded) {
             r_str* c = malloc(sizeof(r_str));
@@ -430,7 +430,8 @@ static int load_var(rx_ctx* ctx, const char* name, rval* out, r_err* err, int li
             }
             c->n = mv->aelem[0].u.memo.loaded->n;
             c->utf8 =
-                rx_strdup(mv->aelem[0].u.memo.loaded->utf8 ? mv->aelem[0].u.memo.loaded->utf8 : "");
+                rx_memdup0(mv->aelem[0].u.memo.loaded->utf8 ? mv->aelem[0].u.memo.loaded->utf8 : "",
+                           mv->aelem[0].u.memo.loaded->utf8 ? mv->aelem[0].u.memo.loaded->n : 0);
             out->u.memo.loaded = c;
         }
         return R_OK;
@@ -439,7 +440,7 @@ static int load_var(rx_ctx* ctx, const char* name, rval* out, r_err* err, int li
         rx_rval_free(out);
         *out = mv->val;
         if (mv->val.t == RX_T_C && mv->val.u.c.utf8) {
-            out->u.c.utf8 = rx_strdup(mv->val.u.c.utf8);
+            out->u.c.utf8 = rx_memdup0(mv->val.u.c.utf8, mv->val.u.c.n);
             out->u.c.n = mv->val.u.c.n;
         } else if (mv->val.t == RX_T_M) {
             out->u.memo.blk = mv->val.u.memo.blk;
@@ -450,7 +451,8 @@ static int load_var(rx_ctx* ctx, const char* name, rval* out, r_err* err, int li
                     RX_FATAL("out of memory");
                 }
                 c->n = mv->val.u.memo.loaded->n;
-                c->utf8 = rx_strdup(mv->val.u.memo.loaded->utf8 ? mv->val.u.memo.loaded->utf8 : "");
+                c->utf8 = rx_memdup0(mv->val.u.memo.loaded->utf8 ? mv->val.u.memo.loaded->utf8 : "",
+                                     mv->val.u.memo.loaded->utf8 ? mv->val.u.memo.loaded->n : 0);
                 out->u.memo.loaded = c;
             }
         }
@@ -1829,7 +1831,7 @@ int rx_cmd_input(rx_ctx* ctx, rx_stmt* s, int eval) {
     rx_rval_undef(&v);
     v.t = RX_T_C;
     v.u.c.n = l;
-    v.u.c.utf8 = rx_strdup(line);
+    v.u.c.utf8 = rx_memdup0(line, l);
     int rc = rx_memvar_set(ctx, s->target, &v);
     rx_rval_free(&v);
     return rc;

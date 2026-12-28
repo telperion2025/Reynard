@@ -150,8 +150,6 @@ int rx_memo_open(rx_dbf* dbf, int for_write);
 /* ---- codepage.c ---- */
 /** Map a DBF language-driver byte (spec \u00a78.2) to an RX_CP* id; 0 = none. */
 int rx_mark_to_cp(uint8_t mark);
-/** True when the mark is known but has no conversion table yet. */
-int rx_mark_known_no_table(uint8_t mark);
 
 /* ---- field.c ---- */
 /** Decode raw record bytes of one field into an rval (spec \u00a78.2). */

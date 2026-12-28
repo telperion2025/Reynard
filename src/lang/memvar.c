@@ -73,7 +73,7 @@ void rx_rval_deep(rval* dst, const rval* src) {
 static void rval_deep_impl(rval* dst, const rval* src) {
     *dst = *src;
     if (src->t == RX_T_C) {
-        dst->u.c.utf8 = src->u.c.utf8 ? rx_strdup(src->u.c.utf8) : NULL;
+        dst->u.c.utf8 = rx_memdup0(src->u.c.utf8, src->u.c.n);
         dst->u.c.n = src->u.c.n;
     } else if (src->t == RX_T_M) {
         dst->u.memo.blk = src->u.memo.blk;
@@ -84,7 +84,8 @@ static void rval_deep_impl(rval* dst, const rval* src) {
                 RX_FATAL("out of memory");
             }
             c->n = src->u.memo.loaded->n;
-            c->utf8 = rx_strdup(src->u.memo.loaded->utf8 ? src->u.memo.loaded->utf8 : "");
+            c->utf8 = rx_memdup0(src->u.memo.loaded->utf8 ? src->u.memo.loaded->utf8 : "",
+                                 src->u.memo.loaded->utf8 ? src->u.memo.loaded->n : 0);
             dst->u.memo.loaded = c;
         }
     } else if (src->t == RX_T_G) {

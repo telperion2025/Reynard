@@ -118,12 +118,24 @@ static int memo_kind_for(uint8_t version) {
     }
 }
 
-/* dbf path with the extension replaced by the memo extension */
+/* dbf path with the extension replaced by the memo extension: people.dbf has
+   people.FPT, and FoxPro's own tables end in T, as in main.scx and main.sct */
 static void memo_path_for(const char* path, int kind, char* out, size_t outsz) {
+    static const char* const own[] = {".scx", ".frx", ".lbx", ".mnx", ".pjx", ".vcx"};
     snprintf(out, outsz, "%s", path);
     char* dot = strrchr(out, '.');
     char* slash = strrchr(out, '/');
     if (dot && (!slash || dot > slash)) {
+        for (size_t i = 0; kind == RX_MEMO_FPT && i < sizeof(own) / sizeof(own[0]); i++) {
+            if (rx_strcasecmp(dot, own[i]) == 0) {
+                dot[3] = 't';
+                return;
+            }
+        }
+        if (kind == RX_MEMO_FPT && rx_strcasecmp(dot, ".dbc") == 0) {
+            memcpy(dot, ".dct", 4);
+            return;
+        }
         *dot = '\0';
     }
     snprintf(out + strlen(out), outsz - strlen(out), ".%s", kind == RX_MEMO_FPT ? "FPT" : "DBT");
@@ -427,7 +439,8 @@ static int read_fields(rx_dbf* dbf) {
             break;
         case RFT_N:
         case RFT_F:
-            if (f->len < 1 || f->len > 20 || f->dec > 18) {
+            /* FoxPro stops at 20 digits; other programs write wider fields */
+            if (f->len < 1 || f->len > 50 || f->dec > 18) {
                 rc = R_ERR_DBF_FIELDS;
             }
             break;
@@ -552,10 +565,6 @@ int rx_dbf_open(const char* path, int mode, rx_dbf** out) {
     int cp = rx_mark_to_cp(dbf->lang_driver);
     if (cp == -1) {
         rx_log(RX_LOG_WARN, "%s: unknown code page mark 0x%02X, no conversion", path,
-               dbf->lang_driver);
-        cp = 0;
-    } else if (rx_mark_known_no_table(dbf->lang_driver)) {
-        rx_log(RX_LOG_WARN, "%s: code page mark 0x%02X has no table yet, no conversion", path,
                dbf->lang_driver);
         cp = 0;
     }
@@ -1257,17 +1266,11 @@ int rx_memo_open(rx_dbf* dbf, int for_write) {
     int flags = (for_write && !dbf->readonly) ? O_RDWR : O_RDONLY;
     int fd = open(dbf->memo_path, flags | O_CLOEXEC);
     if (fd < 0 && errno == ENOENT) {
-        /* tolerate lowercase sidecar names (memo.fpt vs memo.FPT) */
-        char lower[264];
-        snprintf(lower, sizeof(lower), "%s", dbf->memo_path);
-        for (char* q = lower; *q; q++) {
-            if (*q >= 'A' && *q <= 'Z') {
-                *q = (char)(*q - 'A' + 'a');
-            }
-        }
-        fd = open(lower, flags | O_CLOEXEC);
-        if (fd >= 0) {
-            snprintf(dbf->memo_path, sizeof(dbf->memo_path), "%s", lower);
+        /* another case, as in MEMO.FPT beside memo.dbf */
+        if (rx_file_find(dbf->memo_path)) {
+            fd = open(dbf->memo_path, flags | O_CLOEXEC);
+        } else {
+            errno = ENOENT;
         }
     }
     int fresh = 0;

@@ -2349,7 +2349,7 @@ static int shared_mode(const char* bin, const char* fixtures, const char* workro
     return g_shared_bad ? 1 : 0;
 }
 
-/* ---------------- foxpro (files made by Microsoft Visual FoxPro) ----------------
+/* ---------------- foxpro (files made by Visual FoxPro and Clipper) ----------------
  * testdata/reference: Reynard has to read them, add to them, and leave indexes
  * that still have FoxPro's layout. */
 static int foxpro_mode(const char* bin, const char* dir, const char* workroot) {
@@ -2367,11 +2367,29 @@ static int foxpro_mode(const char* bin, const char* dir, const char* workroot) {
         perror("mkdtemp");
         return 1;
     }
-    static const char* const files[] = {"types.dbf", "types.CDX", "setup.dbf", "setup.CDX",
-                                        "calls.dbf", "calls.CDX", "calls.FPT"};
+    static const char* const files[] = {"types.dbf",
+                                        "types.CDX",
+                                        "setup.dbf",
+                                        "setup.CDX",
+                                        "calls.dbf",
+                                        "calls.CDX",
+                                        "calls.FPT",
+                                        "cp1251.dbf",
+                                        "go-dbase/employees.dbf",
+                                        "go-dbase/employees.CDX",
+                                        "go-dbase/employees.FPT",
+                                        "go-dbase/EXPENSES.DBC",
+                                        "go-dbase/EXPENSES.DCT",
+                                        "go-dbase/EXPENSES.DCX",
+                                        "go-dbase/TEST.DBF",
+                                        "go-dbase/TEST.FPT",
+                                        "blipper/CDATA.DBF",
+                                        "blipper/CDATA.CDX",
+                                        "blipper/BYCODE.IDX"};
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        const char* base = strrchr(files[i], '/');
         snprintf(from, sizeof(from), "%s/%s", dir, files[i]);
-        snprintf(to, sizeof(to), "%s/%s", wd, files[i]);
+        snprintf(to, sizeof(to), "%s/%s", wd, base ? base + 1 : files[i]);
         copy_file(from, to);
     }
     sh_index_ok(wd, "calls.CDX", 16, "the checker accepts an index made by FoxPro");
@@ -2390,6 +2408,39 @@ static int foxpro_mode(const char* bin, const char* dir, const char* workroot) {
         "SET ORDER TO 1\nSCAN\n? TRIM(key_name), value\nENDSCAN\n",
         "CALLS 21\nCITIES 4\nCONTACTS 8\nCONTACT_TYPES 2\n", "and adds a record in index order");
     sh_index_ok(wd, "setup.CDX", 4, "leaving an index in FoxPro's layout");
+    /* tags on fields whose full names only the database knows */
+    sh_expect(absbin, wd, "names.prg",
+              "SET TALK OFF\nUSE employees\n? KEY(2)\nSET ORDER TO TAG department\nSCAN\n"
+              "? TRIM(department), TRIM(lastname)\nENDSCAN\nAPPEND BLANK\n"
+              "REPLACE department WITH \"Nursery\", lastname WITH \"Pan\"\nSCAN\n"
+              "?? TRIM(lastname) + \";\"\nENDSCAN\n?\n",
+              "departmentname\nMarketing Buchanan\nPurchasing Leverling\nSales Davolio\n"
+              "Buchanan;Pan;Leverling;Davolio;\n",
+              "Reynard follows keys on long field names");
+    sh_index_ok(wd, "employees.CDX", 4, "and keeps their index right");
+    sh_expect(
+        absbin, wd, "upper.prg",
+        "SET TALK OFF\nUSE test\n? RECCOUNT(), TRIM(prodname), TRIM(desc)\n? FILE(\"test.dbf\")\n"
+        "USE expenses.dbc\n? TAGCOUNT(), RECCOUNT()\nLOCATE FOR objecttype = \"Table\"\n"
+        "? TRIM(objectname), LEN(property) > 0\n",
+        "3 TEST PRODUCT PRODUCT DESCRIPTION\nT\n2 59\nemployees T\n",
+        "file names match in any case, as in DOS; databases open as tables");
+    sh_expect(absbin, wd, "cyr.prg",
+              "SET TALK OFF\nUSE cp1251\nGO 2\n? TRIM(name)\n"
+              "REPLACE name WITH \"Аптека\"\nUSE cp1251\nGO 2\n? TRIM(name), LEN(TRIM(name))\n",
+              "больничное\nАптека 6\n", "Windows Cyrillic text is read and written");
+    sh_expect(
+        absbin, wd, "idx.prg",
+        "SET TALK OFF\nUSE cdata\nSET ORDER TO TAG bynval\nSCAN\n?? TRIM(code) + "
+        "\";\"\nENDSCAN\n?\n"
+        "COPY STRUCTURE TO four\nUSE four\n"
+        "APPEND BLANK\nREPLACE code WITH \"DELTA\"\nAPPEND BLANK\nREPLACE code WITH \"ALPHA\"\n"
+        "APPEND BLANK\nREPLACE code WITH \"CHARLIE\"\nAPPEND BLANK\n"
+        "REPLACE code WITH \"BRAVO\"\nSET INDEX TO bycode\nSCAN\n?? TRIM(code) + "
+        "\";\"\nENDSCAN\n?\n"
+        "SEEK \"CHARLIE\"\n? FOUND(), RECNO()\n",
+        "BRAVO;ALPHA;CHARLIE;\nALPHA;BRAVO;CHARLIE;DELTA;\nT 3\n",
+        "Reynard uses an .IDX file made by another program");
     printf("foxpro: %s\n", g_shared_bad ? "FAIL" : "PASS");
     if (!g_shared_bad) {
         rm_rf(wd);

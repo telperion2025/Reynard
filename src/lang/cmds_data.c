@@ -24,20 +24,20 @@ static int resolve_table(rx_ctx* ctx, const char* name, char* out, size_t outsz)
     char cand[600];
     /* 1: as given (relative to cwd) */
     snprintf(cand, sizeof(cand), "%s", name);
-    if (access(cand, F_OK) == 0) {
+    if (rx_file_find(cand)) {
         snprintf(out, outsz, "%s", cand);
         return R_OK;
     }
     /* 2: with .dbf appended */
     snprintf(cand, sizeof(cand), "%s.dbf", name);
-    if (access(cand, F_OK) == 0) {
+    if (rx_file_find(cand)) {
         snprintf(out, outsz, "%s", cand);
         return R_OK;
     }
     /* 3: default dir */
     if (ctx->set.defdir[0]) {
         snprintf(cand, sizeof(cand), "%s/%s.dbf", ctx->set.defdir, name);
-        if (access(cand, F_OK) == 0) {
+        if (rx_file_find(cand)) {
             snprintf(out, outsz, "%s", cand);
             return R_OK;
         }
@@ -49,7 +49,7 @@ static int resolve_table(rx_ctx* ctx, const char* name, char* out, size_t outsz)
         char* save = NULL;
         for (char* dir = strtok_r(pathcopy, ",;", &save); dir; dir = strtok_r(NULL, ",;", &save)) {
             snprintf(cand, sizeof(cand), "%s/%s.dbf", dir, name);
-            if (access(cand, F_OK) == 0) {
+            if (rx_file_find(cand)) {
                 snprintf(out, outsz, "%s", cand);
                 return R_OK;
             }
@@ -1862,26 +1862,26 @@ static int resolve_read_path(rx_ctx* ctx, const char* name, const char* ext, cha
                              size_t outsz) {
     char cand[600];
     snprintf(cand, sizeof(cand), "%s", name);
-    if (access(cand, F_OK) == 0) {
+    if (rx_file_find(cand)) {
         snprintf(out, outsz, "%s", cand);
         return R_OK;
     }
     if (ext) {
         snprintf(cand, sizeof(cand), "%s.%s", name, ext);
-        if (access(cand, F_OK) == 0) {
+        if (rx_file_find(cand)) {
             snprintf(out, outsz, "%s", cand);
             return R_OK;
         }
     }
     if (ctx->set.defdir[0]) {
         snprintf(cand, sizeof(cand), "%s/%s", ctx->set.defdir, name);
-        if (access(cand, F_OK) == 0) {
+        if (rx_file_find(cand)) {
             snprintf(out, outsz, "%s", cand);
             return R_OK;
         }
         if (ext) {
             snprintf(cand, sizeof(cand), "%s/%s.%s", ctx->set.defdir, name, ext);
-            if (access(cand, F_OK) == 0) {
+            if (rx_file_find(cand)) {
                 snprintf(out, outsz, "%s", cand);
                 return R_OK;
             }
@@ -1893,13 +1893,13 @@ static int resolve_read_path(rx_ctx* ctx, const char* name, const char* ext, cha
         char* save = NULL;
         for (char* dir = strtok_r(pathcopy, ",;", &save); dir; dir = strtok_r(NULL, ",;", &save)) {
             snprintf(cand, sizeof(cand), "%s/%s", dir, name);
-            if (access(cand, F_OK) == 0) {
+            if (rx_file_find(cand)) {
                 snprintf(out, outsz, "%s", cand);
                 return R_OK;
             }
             if (ext) {
                 snprintf(cand, sizeof(cand), "%s/%s.%s", dir, name, ext);
-                if (access(cand, F_OK) == 0) {
+                if (rx_file_find(cand)) {
                     snprintf(out, outsz, "%s", cand);
                     return R_OK;
                 }

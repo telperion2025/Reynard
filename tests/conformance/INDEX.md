@@ -111,3 +111,4 @@ by CI (`.github/workflows/ci.yml` conformance-index job).
 | 104_use_areas | §8.1 USE replaces the table in its area, IN 0 takes the lowest free area and does not select it, USED() ignores case, fields hide variables of the same name (m. and m-> reach them) |
 | 105_err_in_function | §7.4 an error inside a function is reported once, with the line in the function |
 | 106_seek_case | §8.4 SEEK is case-sensitive, matches the start of the key with EXACT OFF and the whole key with EXACT ON |
+| 107_foxpro_forms | §8.6 REPLACE with FOR/ALL after the fields, SCATTER TO / GATHER FROM an array without the word ARRAY, SCATTER MEMVAR MEMO, zero bytes in text |

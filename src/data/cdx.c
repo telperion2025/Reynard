@@ -675,19 +675,13 @@ static void idx_add(rx_dbf* dbf, rx_idx* ix, size_t at) {
 /* path of the structural CDX: the table's name with .cdx, whichever case
    the file on disk uses. Returns 1 when it exists. */
 static int structural_path(const rx_dbf* dbf, char* out, size_t outsz) {
-    static const char* const exts[] = {".cdx", ".CDX", ".Cdx"};
     size_t l = strlen(dbf->path);
-    if (l >= 4 && rx_strcasecmp(dbf->path + l - 4, ".dbf") == 0) {
+    int dbc = l >= 4 && rx_strcasecmp(dbf->path + l - 4, ".dbc") == 0;
+    if (dbc || (l >= 4 && rx_strcasecmp(dbf->path + l - 4, ".dbf") == 0)) {
         l -= 4;
     }
-    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
-        snprintf(out, outsz, "%.*s%s", (int)l, dbf->path, exts[i]);
-        if (access(out, F_OK) == 0) {
-            return 1;
-        }
-    }
-    snprintf(out, outsz, "%.*s.cdx", (int)l, dbf->path);
-    return 0;
+    snprintf(out, outsz, "%.*s%s", (int)l, dbf->path, dbc ? ".dcx" : ".cdx");
+    return rx_file_find(out);
 }
 
 static int has_ext(const char* path, const char* ext) {

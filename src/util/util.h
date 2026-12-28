@@ -53,8 +53,15 @@ int rx_strncasecmp(const char* a, const char* b, size_t n);
 int rx_wildmatch(const char* pat, const char* str);
 /** Uppercase ASCII in place. */
 void rx_strtoupper(char* s);
+/** 1 when the file exists. DOS and Windows ignore case in file names, so when
+    there is no exact match, path is changed to a file in that directory whose
+    name differs only in case (the first one in byte order). */
+int rx_file_find(char* path);
 /** Duplicate a C string (NULL-safe). */
 char* rx_strdup(const char* s);
+
+/** Copy n bytes, which may hold zeros, and end them with one. NULL gives NULL. */
+char* rx_memdup0(const char* s, size_t n);
 /** Portable mkdtemp(3) replacement (macOS hides mkdtemp under strict
  *  _POSIX_C_SOURCE): replaces the trailing XXXXXX with pid+counter. */
 int rx_mkdtemp(char* tmpl);
@@ -86,6 +93,8 @@ int utf8_cp_width(uint32_t cp);
 #define RX_CP850 850
 #define RX_CP852 852
 #define RX_CP866 866
+#define RX_CP1250 1250
+#define RX_CP1251 1251
 #define RX_CP1252 1252
 /** Convert single-byte buffer to UTF-8. Unknown bytes map to U+FFFD. */
 int cp_to_utf8(int cp, const uint8_t* in, size_t n, char** out, size_t* outn);

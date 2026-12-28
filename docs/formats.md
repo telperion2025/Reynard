@@ -43,8 +43,7 @@ contiguous. File ends with 0x1A.
 | T | 4-byte LE julian day + 4-byte LE milliseconds since midnight |
 
 **Code page marks (byte 29):** 0x00 none, 0x01 CP437, 0x02 CP850,
-0x03/0x57/0xC8 CP1252, 0x64 CP852 (table pending — no conversion +
-warning, see DEVIATIONS), 0x65 CP866. Unknown marks: no conversion, one
+0x03/0x57 CP1252, 0x64 CP852, 0x65 CP866, 0xC8 CP1250, 0xC9 CP1251. Unknown marks: no conversion, one
 warning. `SET CODEPAGE` / `REYNARD_CODEPAGE` override session conversion.
 Character data converts at the DBF boundary; UTF-8 internally.
 

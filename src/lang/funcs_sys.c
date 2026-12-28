@@ -338,7 +338,7 @@ static int f_file(rx_ctx* c, size_t argc, const rval* argv, rval* out, r_err* er
     size_t k = n < 259 ? n : 259;
     memcpy(nm, s, k);
     nm[k] = '\0';
-    f_logic(out, access(nm, F_OK) == 0 ? L_T : L_F);
+    f_logic(out, rx_file_find(nm) ? L_T : L_F);
     (void)c;
     return R_OK;
 }

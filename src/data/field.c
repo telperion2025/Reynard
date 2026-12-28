@@ -104,7 +104,8 @@ int rx_field_decode(const rx_dbf* dbf, size_t fldidx, const uint8_t* raw, rval* 
         int m = (tmp[4] - '0') * 10 + (tmp[5] - '0');
         int d = (tmp[6] - '0') * 10 + (tmp[7] - '0');
         if (y < 1 || m < 1 || m > 12 || d < 1 || d > 31) {
-            return R_ERR_DATE_RANGE;
+            memset(&out->u.d, 0, sizeof(out->u.d)); /* not a date: shown as empty */
+            return R_OK;
         }
         out->u.d.y = (int16_t)y;
         out->u.d.m = (int16_t)m;
@@ -122,7 +123,7 @@ int rx_field_decode(const rx_dbf* dbf, size_t fldidx, const uint8_t* raw, rval* 
         int y, m, d;
         rx_civil((long)jdn - RX_JDN_1970, &y, &m, &d);
         if (y < 1 || y > 9999 || ms < 0 || ms >= 86400000) {
-            return R_ERR_DATE_RANGE;
+            return R_OK; /* not a date: shown as empty */
         }
         if (ms % 1000 == 999 && ms < 86399999) {
             ms++; /* Visual FoxPro often stores 16:10:00 as 16:09:59.999 */
@@ -258,9 +259,8 @@ int rx_field_encode(const rx_dbf* dbf, size_t fldidx, const rval* in, uint8_t* r
             return R_ERR_TYPE;
         }
         char tmp[64];
-        snprintf(tmp, sizeof(tmp), "%.*f", f->dec, d);
-        size_t nl = strlen(tmp);
-        if (nl > f->len) {
+        size_t nl = (size_t)snprintf(tmp, sizeof(tmp), "%.*f", f->dec, d);
+        if (nl > f->len || nl >= sizeof(tmp)) {
             memset(raw, '*', f->len); /* numeric overflow: asterisks */
         } else {
             memcpy(raw + (f->len - nl), tmp, nl);
