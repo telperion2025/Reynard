@@ -2427,8 +2427,9 @@ static int foxpro_mode(const char* bin, const char* dir, const char* workroot) {
         "file names match in any case, as in DOS; databases open as tables");
     sh_expect(absbin, wd, "cyr.prg",
               "SET TALK OFF\nUSE cp1251\nGO 2\n? TRIM(name)\n"
-              "REPLACE name WITH \"Аптека\"\nUSE cp1251\nGO 2\n? TRIM(name), LEN(TRIM(name))\n",
-              "больничное\nАптека 6\n", "Windows Cyrillic text is read and written");
+              "REPLACE name WITH \"Аптека\"\n"
+              "USE cp1251\nGO 2\n? TRIM(name), LEN(TRIM(name))\n",
+              "больничное\nАптека 6\n", "Cyrillic text is read and written");
     sh_expect(
         absbin, wd, "idx.prg",
         "SET TALK OFF\nUSE cdata\nSET ORDER TO TAG bynval\nSCAN\n?? TRIM(code) + "
